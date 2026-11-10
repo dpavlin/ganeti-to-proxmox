@@ -11,7 +11,8 @@ This repository provides automated scripts and documentation for migrating Ganet
 | [`migrate-to-kernel.sh`](file:///home/dpavlin/ganeti/migrate-to-kernel.sh) | End-to-end Ganeti VM migration orchestrator from host kernel to internal kernel | Cluster master / Workstation |
 | [`lv-insert-part.sh`](file:///home/dpavlin/ganeti/lv-insert-part.sh) | Injects MBR partition table into unpartitioned ext4 logical volumes at a 1 MiB offset | Ganeti Primary Node (LVM LV host) |
 | [`test-ovpn-services.sh`](file:///home/dpavlin/ganeti/test-ovpn-services.sh) | 32-point non-destructive test suite verifying OpenVPN services, networking, NAT, and backends | Target instance or Workstation |
-| [`upgrade-ovpn.sh`](file:///home/dpavlin/ganeti/upgrade-ovpn.sh) | Multi-stage Debian distribution upgrade (Debian 9 Stretch &rarr; 10 Buster &rarr; 11 Bullseye &rarr; 12 Bookworm) | Cluster master / Workstation |
+| [`upgrade-ovpn.sh`](file:///home/dpavlin/ganeti/upgrade-ovpn.sh) | Multi-stage Debian distribution upgrade (Debian 9 Stretch &rarr; 10 Buster &rarr; 11 Bullseye &rarr; 12 Bookworm &rarr; 13 Trixie) | Cluster master / Workstation |
+| [`test-dot1x-services.sh`](file:///home/dpavlin/ganeti/test-dot1x-services.sh) | 30-point diagnostic test suite verifying FreeRADIUS, edge network interfaces, and live proxy authentication | Target instance or Workstation |
 
 ---
 
@@ -98,4 +99,5 @@ Each stage automatically runs `./test-ovpn-services.sh` after rebooting into the
 
 - [`GANETI-KERNEL-MIGRATION.md`](file:///home/dpavlin/ganeti/GANETI-KERNEL-MIGRATION.md): Deep-dive technical guide for partition insertion, DRBD unbinding/rebinding, and GRUB setup.
 - [`OVPN-UPGRADE-GUIDE.md`](file:///home/dpavlin/ganeti/OVPN-UPGRADE-GUIDE.md): Staged distribution upgrade procedures, repository configurations, Perl/LDAP authentication changes, and disk space management.
+- [`DOT1X-UPGRADE-PLAN.md`](file:///home/dpavlin/ganeti/DOT1X-UPGRADE-PLAN.md): Edge 802.1X RADIUS operational guide, maintenance constraints, and staged upgrade roadmap.
 - [`remote/`](file:///home/dpavlin/ganeti/remote/): Archived infrastructure state, configuration backups, and post-upgrade verification captures.
