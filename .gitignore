@@ -1,1 +1,6 @@
 *.swp
+*.key
+*.password
+passwd-*
+*.pem
+*.csr
