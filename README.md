@@ -13,6 +13,7 @@ This repository provides automated scripts and documentation for migrating Ganet
 | [`test-ovpn-services.sh`](file:///home/dpavlin/ganeti/test-ovpn-services.sh) | 32-point non-destructive test suite verifying OpenVPN services, networking, NAT, and backends | Target instance or Workstation |
 | [`upgrade-ovpn.sh`](file:///home/dpavlin/ganeti/upgrade-ovpn.sh) | Multi-stage Debian distribution upgrade (Debian 9 Stretch &rarr; 10 Buster &rarr; 11 Bullseye &rarr; 12 Bookworm &rarr; 13 Trixie) | Cluster master / Workstation |
 | [`test-dot1x-services.sh`](file:///home/dpavlin/ganeti/test-dot1x-services.sh) | 30-point diagnostic test suite verifying FreeRADIUS, edge network interfaces, and live proxy authentication | Target instance or Workstation |
+| [`upgrade-dot1x.sh`](file:///home/dpavlin/ganeti/upgrade-dot1x.sh) | 6-stage distribution upgrade orchestrator for `dot1x` (Wheezy 7 &rarr; Jessie 8 &rarr; Stretch 9 &rarr; Buster 10 &rarr; Bullseye 11 &rarr; Bookworm 12 &rarr; Trixie 13) | Cluster master / Workstation |
 
 ---
 
