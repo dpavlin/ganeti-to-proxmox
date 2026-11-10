@@ -80,13 +80,14 @@ Verification categories:
 To upgrade an instance across Debian releases while maintaining disk headroom (e.g., 5.0 GB disk constraint):
 
 ```bash
-# Run full staged upgrade (Stretch -> Buster -> Bullseye -> Bookworm):
+# Run full staged upgrade (Stretch -> Buster -> Bullseye -> Bookworm -> Trixie):
 ./upgrade-ovpn.sh all
 
 # Or run individual stages sequentially:
 ./upgrade-ovpn.sh 1    # Stretch (9) -> Buster (10)
 ./upgrade-ovpn.sh 2    # Buster (10) -> Bullseye (11)
 ./upgrade-ovpn.sh 3    # Bullseye (11) -> Bookworm (12)
+./upgrade-ovpn.sh 4    # Bookworm (12) -> Trixie (13)
 ```
 
 Each stage automatically runs `./test-ovpn-services.sh` after rebooting into the new kernel before progressing.
