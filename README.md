@@ -1,0 +1,100 @@
+# Ganeti VM Kernel Migration & Distribution Upgrade Tooling
+
+This repository provides automated scripts and documentation for migrating Ganeti KVM virtual machines from legacy host-provided kernels to self-contained, internal kernels with GRUB bootloaders, as well as executing verified multi-stage Debian distribution upgrades.
+
+---
+
+## Tooling Inventory
+
+| Script | Purpose | Execution Context |
+| :--- | :--- | :--- |
+| [`migrate-to-kernel.sh`](file:///home/dpavlin/ganeti/migrate-to-kernel.sh) | End-to-end Ganeti VM migration orchestrator from host kernel to internal kernel | Cluster master / Workstation |
+| [`lv-insert-part.sh`](file:///home/dpavlin/ganeti/lv-insert-part.sh) | Injects MBR partition table into unpartitioned ext4 logical volumes at a 1 MiB offset | Ganeti Primary Node (LVM LV host) |
+| [`test-ovpn-services.sh`](file:///home/dpavlin/ganeti/test-ovpn-services.sh) | 32-point non-destructive test suite verifying OpenVPN services, networking, NAT, and backends | Target instance or Workstation |
+| [`upgrade-ovpn.sh`](file:///home/dpavlin/ganeti/upgrade-ovpn.sh) | Multi-stage Debian distribution upgrade (Debian 9 Stretch &rarr; 10 Buster &rarr; 11 Bullseye &rarr; 12 Bookworm) | Cluster master / Workstation |
+
+---
+
+## Architectural Background
+
+### 1. The Host Kernel Problem
+Historically, Ganeti KVM instances at FFZG were launched using host-provided kernels specified via hypervisor parameters:
+```bash
+kernel_path: /boot/vmlinuz-3.16.0-5-amd64
+initrd_path: /boot/initrd.img-3.16.0-5-amd64
+root_path: /dev/vda
+```
+In this configuration:
+- The VM disk (`/dev/vda`) contains a raw ext4 filesystem starting at byte 0, without a partition table (no MBR or GPT).
+- VMs cannot upgrade their own kernels, install out-of-tree kernel modules, or boot modern systemd kernels independently.
+- Updating cluster node kernels risks incompatibility with legacy guest userlands.
+
+### 2. The Partition Injection Solution
+Standard partition tools (`fdisk`, `parted`) cannot simply add an MBR partition to an existing filesystem starting at byte 0 without shifting or destroying filesystem structures. 
+
+The [`lv-insert-part.sh`](file:///home/dpavlin/ganeti/lv-insert-part.sh) script solves this by:
+1. Writing an MBR partition table with an entry starting at sector 2048 (1 MiB offset) spanning the remaining disk space.
+2. Preserving the exact filesystem UUID and volume label.
+3. Invoking `mkfs.ext4 -S -E offset=1048576 -U <UUID> -L <LABEL> <DEV>` to rewrite ext4 superblocks and group descriptor tables at the 1 MiB offset, without zeroing data blocks or inode tables.
+4. Updating guest `/etc/fstab` to reference `/dev/vda1` (or filesystem UUID).
+5. Installing `grub-pc` into the 1 MiB MBR gap.
+
+---
+
+## Quick Start Workflows
+
+### A. Migrating a Ganeti VM to Internal Kernel
+
+```bash
+# Migrate an instance end-to-end (stops instance, injects partition, installs kernel/GRUB, restores DRBD)
+./migrate-to-kernel.sh <instance-name>
+```
+
+For manual step-by-step instructions or troubleshooting, refer to [`GANETI-KERNEL-MIGRATION.md`](file:///home/dpavlin/ganeti/GANETI-KERNEL-MIGRATION.md).
+
+### B. Running the Diagnostic Test Suite
+
+The test suite checks 32 distinct system components across 9 diagnostic categories:
+
+```bash
+# Run tests directly on the instance:
+./test-ovpn-services.sh
+
+# Or run remotely over SSH:
+./test-ovpn-services.sh ovpn
+```
+
+Verification categories:
+1. **Systemd Services**: `openvpn@*`, `openvpn2influx`, `nginx`, `netfilter-persistent`, `ssh`
+2. **Network Interfaces**: `tun0` (LDAP), `tun1` (Guest), `eth0` (Primary), `eth0:0`/`eth0:1` (SNAT pools), `eth2` (Internal)
+3. **Listening Sockets**: UDP 11941, UDP 11943, TCP 80, TCP 443
+4. **Kernel Routing**: `net.ipv4.ip_forward = 1`
+5. **IPTables & NAT**: Forwarding rules and SNAT mappings
+6. **Backend Connectivity**: LDAPS (`ldap.ffzg.hr:636`), InfluxDB (`influx.ffzg.hr:8086`), ICMP default gateway
+7. **Nginx Web Profiles**: HTTPS client `.ovpn` configuration downloads
+8. **Authentication Modules**: `openvpn-auth-ldap.so`, `openvpn-auth-file.pl`, `Apache::Htpasswd` execution
+9. **Active Sessions**: Connection counts and log parsing
+
+### C. Upgrading Debian Distributions
+
+To upgrade an instance across Debian releases while maintaining disk headroom (e.g., 5.0 GB disk constraint):
+
+```bash
+# Run full staged upgrade (Stretch -> Buster -> Bullseye -> Bookworm):
+./upgrade-ovpn.sh all
+
+# Or run individual stages sequentially:
+./upgrade-ovpn.sh 1    # Stretch (9) -> Buster (10)
+./upgrade-ovpn.sh 2    # Buster (10) -> Bullseye (11)
+./upgrade-ovpn.sh 3    # Bullseye (11) -> Bookworm (12)
+```
+
+Each stage automatically runs `./test-ovpn-services.sh` after rebooting into the new kernel before progressing.
+
+---
+
+## Documentation Index
+
+- [`GANETI-KERNEL-MIGRATION.md`](file:///home/dpavlin/ganeti/GANETI-KERNEL-MIGRATION.md): Deep-dive technical guide for partition insertion, DRBD unbinding/rebinding, and GRUB setup.
+- [`OVPN-UPGRADE-GUIDE.md`](file:///home/dpavlin/ganeti/OVPN-UPGRADE-GUIDE.md): Staged distribution upgrade procedures, repository configurations, Perl/LDAP authentication changes, and disk space management.
+- [`remote/`](file:///home/dpavlin/ganeti/remote/): Archived infrastructure state, configuration backups, and post-upgrade verification captures.
