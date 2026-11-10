@@ -4,3 +4,6 @@
 passwd-*
 *.pem
 *.csr
+*.tar.gz
+*.tgz
+*.bak
