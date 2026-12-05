@@ -108,7 +108,30 @@ with tempfile.TemporaryDirectory() as d:
     _, err = p2.communicate(bytes(stream))
     assert p2.returncode != 0 and b"MERKLE MISMATCH" in err, "Tamper was not rejected"
 
-print("blocksync-zvol.py: sparse + parallel delta + tamper detection OK")
+    # 4-stripe concurrent FIFO -> strict sequential recv-sparse-multi test
+    dst_multi = os.path.join(d, "dst_multi.img")
+    with open(dst_multi, "wb") as f:
+        f.truncate(size)
+    fifos = []
+    for k in range(4):
+        fp = os.path.join(d, "fifo{}".format(k))
+        os.mkfifo(fp)
+        fifos.append(fp)
+
+    # Launch receiver first, then 4 concurrent striped senders
+    recv_p = subprocess.Popen(["python3", BS, "recv-sparse-multi", dst_multi] + fifos)
+    send_ps = []
+    for k in range(4):
+        fout = open(fifos[k], "wb")
+        sp = subprocess.Popen(["python3", BS, "send-sparse", "--stripe", "{}/4".format(k), src], stdout=fout)
+        send_ps.append((sp, fout))
+    for sp, fout in send_ps:
+        assert sp.wait() == 0, "Striped sender failed"
+        fout.close()
+    assert recv_p.wait() == 0, "recv-sparse-multi failed"
+    assert sha256_file(src) == sha256_file(dst_multi), "4-stripe sequential SHA-256 mismatch"
+
+print("blocksync-zvol.py: sparse + 4-stripe sequential + parallel delta + tamper detection OK")
 PY
 then
     ok "blocksync-zvol.py full integrity & parallel suite"
