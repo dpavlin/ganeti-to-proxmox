@@ -166,7 +166,7 @@ init_pve_cluster() {
     # Configure tag color map (non-destructive: sets color-map & preserves allowed-tags)
     local color_map="from-ganeti:0066CC:FFFFFF;g-infosl:D9534F:FFFFFF;u-dpavlin:2E7D32:FFFFFF;os-linux:455A64:FFFFFF;os-windows:0078D7:FFFFFF;arch-i386:EF6C00:FFFFFF;path-a-grub:8E24AA:FFFFFF;ha-critical:C62828:FFFFFF;admin-down:757575:FFFFFF"
     log "INFO" "  Configuring PVE cluster tag-style color-map..."
-    ssh_run "$PVE_API_HOST" "pvesh set /cluster/options --tag-style 'color-map=${color_map},ordering=config,shape=rounded'"
+    ssh_run "$PVE_API_HOST" "pvesh set /cluster/options --tag-style 'color-map=${color_map},ordering=config,shape=full'"
 
     log "INFO" "Verification: PVE pools now configured:"
     ssh_run "$PVE_API_HOST" "pvesh get /pools --output-format json-pretty"
@@ -641,6 +641,55 @@ EOF
 }
 
 # ==============================================================================
+# Direct Server-to-Server Encrypted Stream over Port 22 (ZERO workstation bandwidth!)
+# Uses a 1-time ephemeral ed25519 key restricted by:
+#   from="<dst_ip>",restrict,command="<exact send_cmd>"
+# pulled directly by dst_host over 10 GbE vmbr0 (aes128-gcm@openssh.com),
+# then immediately revoked from authorized_keys on completion/failure.
+# ==============================================================================
+stream_direct_ssh() {
+    local src_host="$1"
+    local dst_host="$2"
+    local send_cmd="$3"
+    local recv_cmd="$4"
+
+    local src_ip dst_ip
+    src_ip="$(ssh_run "$src_host" "ip -4 -o addr show dev br0002 2>/dev/null | awk '{split(\$4,a,\"/\"); print a[1]; exit}'")"
+    dst_ip="$(ssh_run "$dst_host" "ip -4 -o addr show dev vmbr0 2>/dev/null | awk '{split(\$4,a,\"/\"); print a[1]; exit}'")"
+    [[ -n "$src_ip" && -n "$dst_ip" ]] || { log "ERROR" "Could not resolve direct 10GbE IPs (src=${src_ip:-?} dst=${dst_ip:-?})"; return 1; }
+
+    local tag="MIG-EPHEMERAL-${TARGET_VMID}-$$"
+    local key_remote="/tmp/mig-key-${TARGET_VMID}-$$"
+
+    log "INFO" "Direct 10GbE SSH stream (port 22, aes128-gcm): ${src_host} (${src_ip}) -> ${dst_host} (${dst_ip}) [0 bytes via workstation]"
+
+    # Generate 1-time ephemeral ed25519 key on dst_host and get public key
+    local pubkey
+    pubkey="$(ssh_run "$dst_host" "rm -f '${key_remote}' '${key_remote}.pub'; ssh-keygen -q -t ed25519 -N '' -C '${tag}' -f '${key_remote}' && cat '${key_remote}.pub'")"
+    [[ -n "$pubkey" ]] || { log "ERROR" "Failed to generate ephemeral SSH key on ${dst_host}"; return 1; }
+
+    # Authorize strictly for this single IP + single forced read-only send command on src_host
+    local auth_line="from=\"${dst_ip}\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command=\"${send_cmd}\" ${pubkey}"
+    printf '%s\n' "$auth_line" | ssh_run "$src_host" "mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
+
+    # Pull directly from src_ip -> dst_host over 10GbE
+    local rc=0
+    if ! ssh_run "$dst_host" "set -o pipefail; ssh -i '${key_remote}' -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -c aes128-gcm@openssh.com 'root@${src_ip}' | ${recv_cmd}"; then
+        rc=1
+    fi
+
+    # Immediately revoke ephemeral key on src_host and delete private key on dst_host
+    ssh_run "$src_host" "{ grep -vF '${tag}' /root/.ssh/authorized_keys || true; } > /root/.ssh/authorized_keys.tmp && mv /root/.ssh/authorized_keys.tmp /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys" || true
+    ssh_run "$dst_host" "rm -f '${key_remote}' '${key_remote}.pub'" || true
+
+    if [[ "$rc" -ne 0 ]]; then
+        log "ERROR" "Direct 10GbE SSH stream failed (rc=${rc})"
+        return 1
+    fi
+    return 0
+}
+
+# ==============================================================================
 # Phase: pass1 (Live LVM snapshot -> sparse PVE ZVOL, zero VM downtime)
 # ==============================================================================
 phase_pass1() {
@@ -713,16 +762,16 @@ phase_pass1() {
         ssh_run "$TARGET_NODE" "udevadm settle 2>/dev/null || sleep 1; test -b '${zvol_dev}'"
 
         log "INFO" "Disk ${i}: creating temporary read-only LVM snapshot ${snap_dev} (${SNAP_SIZE}) on ${GNT_PNODE_SHORT}..."
-        ssh_run "$GNT_PNODE_SHORT" "lvremove -f '${snap_dev}' 2>/dev/null || true; lvcreate -s -r -L '${SNAP_SIZE}' -n '${snap_name}' '${src_lv}'"
+        ssh_run "$GNT_PNODE_SHORT" "lvremove -f '${snap_dev}' 2>/dev/null || true; lvcreate -s -p r -L '${SNAP_SIZE}' -n '${snap_name}' '${src_lv}'"
 
-        log "INFO" "Disk ${i}: streaming sparse blocks ${GNT_PNODE_SHORT}:${snap_dev} -> ${TARGET_NODE}:${zvol_dev}..."
-        # Copy blocksync-zvol.py once to /tmp on both ends, stream, then verify Merkle root
+        log "INFO" "Disk ${i}: streaming sparse blocks directly ${GNT_PNODE_SHORT}:${snap_dev} -> ${TARGET_NODE}:${zvol_dev}..."
         local bs_rc=0
         cat "$BLOCKSYNC_PY" | ssh_run "$GNT_PNODE_SHORT" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
         cat "$BLOCKSYNC_PY" | ssh_run "$TARGET_NODE" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
 
-        if ! ( "$KSSH" "${SSH_OPTS[@]}" "root@${GNT_PNODE_SHORT}" "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-sparse '${snap_dev}'" \
-             | "$KSSH" "${SSH_OPTS[@]}" "root@${TARGET_NODE}" "python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-sparse '${zvol_dev}'" ); then
+        if ! stream_direct_ssh "$GNT_PNODE_SHORT" "$TARGET_NODE" \
+            "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-sparse '${snap_dev}'" \
+            "python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-sparse '${zvol_dev}'"; then
             bs_rc=1
         fi
 
@@ -833,9 +882,10 @@ phase_cutover() {
         local zvol_dev="/dev/zvol/${zvol_ds}"
         local man_remote="/tmp/mig-${TARGET_VMID}-d${i}.hashes"
 
-        log "INFO" "Disk ${i}: running 4 MiB SHA-256 delta sync ${GNT_PNODE_SHORT}:${src_lv} -> ${TARGET_NODE}:${zvol_dev}..."
-        "$KSSH" "${SSH_OPTS[@]}" "root@${GNT_PNODE_SHORT}" "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-delta '${src_lv}' '${man_remote}'" \
-          | "$KSSH" "${SSH_OPTS[@]}" "root@${TARGET_NODE}" "python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-delta '${zvol_dev}' '${man_remote}'"
+        log "INFO" "Disk ${i}: running direct 10GbE 4 MiB SHA-256 delta sync ${GNT_PNODE_SHORT}:${src_lv} -> ${TARGET_NODE}:${zvol_dev}..."
+        stream_direct_ssh "$GNT_PNODE_SHORT" "$TARGET_NODE" \
+            "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-delta '${src_lv}' '${man_remote}'" \
+            "python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-delta '${zvol_dev}' '${man_remote}'"
 
         ssh_run "$GNT_PNODE_SHORT" "rm -f '${man_remote}'"
         ssh_run "$TARGET_NODE" "rm -f '${man_remote}'"
