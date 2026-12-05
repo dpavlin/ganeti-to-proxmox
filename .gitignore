@@ -7,3 +7,4 @@ passwd-*
 *.tar.gz
 *.tgz
 *.bak
+*.hashes
