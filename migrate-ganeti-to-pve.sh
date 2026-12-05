@@ -603,8 +603,11 @@ fi
 rm -f "\$MNT_DST/boot/grub/device.map"
 chroot "\$MNT_DST" /usr/bin/env GRUB_DISABLE_OS_PROBER=true /usr/sbin/update-grub
 
-test -f "\$MNT_DST/boot/grub/i386-pc/core.img" || test -f "\$MNT_DST/boot/grub/core.img"
-grep -qE 'insmod (part_msdos|pc)' "\$MNT_DST/boot/grub/grub.cfg"
+if [ -f "\$MNT_DST/boot/grub/i386-pc/core.img" ]; then
+    grep -q 'insmod part_msdos' "\$MNT_DST/boot/grub/grub.cfg"
+else
+    test -f "\$MNT_DST/boot/grub/core.img"
+fi
 grep -q 'vmlinuz-' "\$MNT_DST/boot/grub/grub.cfg"
 sync
 echo "[path-a] Partition + GRUB install VERIFIED on \$ZVOL_DEV"
@@ -646,8 +649,11 @@ fi
 rm -f "\$MNT/boot/grub/device.map"
 chroot "\$MNT" /usr/bin/env GRUB_DISABLE_OS_PROBER=true /usr/sbin/update-grub
 
-test -f "\$MNT/boot/grub/i386-pc/core.img" || test -f "\$MNT/boot/grub/core.img"
-grep -qE 'insmod (part_msdos|pc)' "\$MNT/boot/grub/grub.cfg"
+if [ -f "\$MNT/boot/grub/i386-pc/core.img" ]; then
+    grep -q 'insmod part_msdos' "\$MNT/boot/grub/grub.cfg"
+else
+    test -f "\$MNT/boot/grub/core.img"
+fi
 grep -q 'vmlinuz-' "\$MNT/boot/grub/grub.cfg"
 sync
 echo "[path-a] GRUB chroot install VERIFIED on \$ZVOL_DEV"
@@ -657,10 +663,11 @@ EOF
 
 # ==============================================================================
 # Direct Server-to-Server Encrypted Stream over Port 22 (ZERO workstation bandwidth!)
+# Pushes from src_host -> dst_host:22 (avoids Ganeti PUBLIC_IN --hitcount 4 rate
+# limit on br0002; PUBLIC_OUT allows unlimited outbound TCP/22 to PVE hosts).
 # Uses a 1-time ephemeral ed25519 key restricted by:
-#   from="<dst_ip>",restrict,command="<exact send_cmd>"
-# pulled directly by dst_host over 10 GbE vmbr0 (aes128-gcm@openssh.com),
-# then immediately revoked from authorized_keys on completion/failure.
+#   from="<src_ip>",no-pty,...,command="<exact recv_cmd>"
+# immediately revoked from dst_host authorized_keys on completion/failure.
 # ==============================================================================
 stream_direct_ssh() {
     local src_host="$1"
@@ -676,39 +683,40 @@ stream_direct_ssh() {
     local tag="MIG-EPHEMERAL-${TARGET_VMID}-$$"
     local key_remote="/tmp/mig-key-${TARGET_VMID}-$$"
 
-    log "INFO" "Direct 10GbE SSH stream (port 22, aes128-gcm): ${src_host} (${src_ip}) -> ${dst_host} (${dst_ip}) [0 bytes via workstation]"
+    log "INFO" "Direct 10GbE SSH push (port 22, aes128-gcm): ${src_host} (${src_ip}) -> ${dst_host} (${dst_ip}) [0 bytes via workstation]"
 
-    # Generate 1-time ephemeral ed25519 key on dst_host and get public key
+    # Generate 1-time ephemeral ed25519 key on src_host
     local pubkey
-    pubkey="$(ssh_run "$dst_host" "rm -f '${key_remote}' '${key_remote}.pub'; ssh-keygen -q -t ed25519 -N '' -C '${tag}' -f '${key_remote}' && cat '${key_remote}.pub'")"
-    [[ -n "$pubkey" ]] || { log "ERROR" "Failed to generate ephemeral SSH key on ${dst_host}"; return 1; }
+    pubkey="$(ssh_run "$src_host" "rm -f '${key_remote}' '${key_remote}.pub'; ssh-keygen -q -t ed25519 -N '' -C '${tag}' -f '${key_remote}' && cat '${key_remote}.pub'")"
+    [[ -n "$pubkey" ]] || { log "ERROR" "Failed to generate ephemeral SSH key on ${src_host}"; return 1; }
 
-    # Authorize strictly for this single IP + single forced read-only send command on src_host
-    local auth_line="from=\"${dst_ip}\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command=\"${send_cmd}\" ${pubkey}"
-    printf '%s\n' "$auth_line" | ssh_run "$src_host" "mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
+    # Authorize strictly on dst_host for this single src_ip + single forced recv command
+    local auth_line="from=\"${src_ip}\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command=\"${recv_cmd}\" ${pubkey}"
+    printf '%s\n' "$auth_line" | ssh_run "$dst_host" "mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
 
-    # Pull directly from src_ip -> dst_host over 10GbE
+    # Push directly from src_host -> dst_ip over 10GbE
     local rc=0
-    if ! ssh_run "$dst_host" "set -o pipefail; ssh -i '${key_remote}' -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -c aes128-gcm@openssh.com 'root@${src_ip}' | ${recv_cmd}"; then
+    if ! ssh_run "$src_host" "set -o pipefail; ${send_cmd} | ssh -i '${key_remote}' -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -c aes128-gcm@openssh.com 'root@${dst_ip}'"; then
         rc=1
     fi
 
-    # Immediately revoke ephemeral key on src_host and delete private key on dst_host
-    ssh_run "$src_host" "{ grep -vF '${tag}' /root/.ssh/authorized_keys || true; } > /root/.ssh/authorized_keys.tmp && mv /root/.ssh/authorized_keys.tmp /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys" || true
-    ssh_run "$dst_host" "rm -f '${key_remote}' '${key_remote}.pub'" || true
+    # Immediately revoke ephemeral key on dst_host and delete private key on src_host
+    ssh_run "$dst_host" "{ grep -vF '${tag}' /root/.ssh/authorized_keys || true; } > /root/.ssh/authorized_keys.tmp && mv /root/.ssh/authorized_keys.tmp /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys" || true
+    ssh_run "$src_host" "rm -f '${key_remote}' '${key_remote}.pub'" || true
 
     if [[ "$rc" -ne 0 ]]; then
-        log "ERROR" "Direct 10GbE SSH stream failed (rc=${rc})"
+        log "ERROR" "Direct 10GbE SSH push failed (rc=${rc})"
         return 1
     fi
     return 0
 }
 
 # ==============================================================================
-# Multi-Stream Direct 10GbE Pull with 100% Strictly Sequential ZVOL Writes
-# Opens N parallel aes128-gcm SSH streams (breaking OpenSSH single-thread ~120MB/s
-# ceiling) and reassembles blocks 0, 1, 2, ... in strict sequential order on dst_host
-# via recv-sparse-multi so ZFS ZVOL allocation has ZERO out-of-order fragmentation.
+# Multi-Stream Direct 10GbE Push with 100% Strictly Sequential ZVOL Writes
+# Pushes N parallel aes128-gcm SSH stripes from src_host -> dst_host:22 (zero
+# PUBLIC_IN rate-limit hits) into N FIFOs on dst_host, where a single
+# recv-sparse-multi process writes blocks 0, 1, 2, ... strictly sequentially to
+# the target ZVOL (ZERO ZFS ZVOL fragmentation).
 # ==============================================================================
 stream_direct_ssh_sparse() {
     local src_host="$1"
@@ -734,54 +742,46 @@ stream_direct_ssh_sparse() {
     local tag="MIG-EPHEMERAL-${TARGET_VMID}-$$"
     local key_prefix="/tmp/mig-key-${TARGET_VMID}-$$"
     local fifo_dir="/tmp/mig-fifo-${TARGET_VMID}-$$"
+    local recv_log="/tmp/mig-recv-${TARGET_VMID}-$$.log"
+    local recv_rc_file="/tmp/mig-recv-${TARGET_VMID}-$$.rc"
 
-    log "INFO" "Direct 10GbE ${n_streams}x-SSH sequential-write stream: ${src_host} (${src_ip}) -> ${dst_host} (${dst_ip}) [0 bytes via workstation, 0 ZVOL fragmentation]"
+    log "INFO" "Direct 10GbE ${n_streams}x-SSH sequential-write push: ${src_host} (${src_ip}) -> ${dst_host} (${dst_ip}) [0 bytes via workstation, 0 ZVOL fragmentation]"
 
-    # Generate N ephemeral keys on dst_host and authorize N forced-command stripes on src_host
-    local auth_lines="" k pubkey send_cmd
-    for (( k=0; k<n_streams; k++ )); do
-        pubkey="$(ssh_run "$dst_host" "rm -f '${key_prefix}-s${k}' '${key_prefix}-s${k}.pub'; ssh-keygen -q -t ed25519 -N '' -C '${tag}-s${k}' -f '${key_prefix}-s${k}' && cat '${key_prefix}-s${k}.pub'")"
-        [[ -n "$pubkey" ]] || { log "ERROR" "Keygen failed for stripe ${k}"; return 1; }
-        send_cmd="python3 /tmp/blocksync-zvol.py ${dbg_bs} send-sparse --stripe ${k}/${n_streams} '${src_dev}'"
-        auth_lines+="from=\"${dst_ip}\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command=\"${send_cmd}\" ${pubkey}"$'\n'
-    done
-
-    printf '%s' "$auth_lines" | ssh_run "$src_host" "mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
-
-    # Run N parallel SSH pulls into FIFOs + 1 strictly sequential recv-sparse-multi writer on dst_host
-    local rc=0
-    if ! ssh_run "$dst_host" "bash -se" <<EOF
+    # Create FIFOs and launch detached recv-sparse-multi on dst_host
+    ssh_run "$dst_host" "bash -se" <<EOF
 set -euo pipefail
-FIFO_DIR='${fifo_dir}'
-KEY_PREFIX='${key_prefix}'
-N=${n_streams}
-SRC_IP='${src_ip}'
-DST_DEV='${dst_dev}'
-DBG_BS='${dbg_bs}'
-
-PIDS=()
-cleanup() {
-    for p in "\${PIDS[@]:-}"; do
-        kill "\$p" 2>/dev/null || true
-    done
-    rm -rf "\$FIFO_DIR"
-}
-trap cleanup EXIT
-
-rm -rf "\$FIFO_DIR"
-mkdir -p "\$FIFO_DIR"
+rm -rf '${fifo_dir}' '${recv_log}' '${recv_rc_file}'
+mkdir -p '${fifo_dir}'
 FIFOS=()
-for (( k=0; k<N; k++ )); do
-    mkfifo "\$FIFO_DIR/s\${k}"
-    FIFOS+=("\$FIFO_DIR/s\${k}")
+for (( k=0; k<${n_streams}; k++ )); do
+    mkfifo "${fifo_dir}/s\${k}"
+    FIFOS+=("${fifo_dir}/s\${k}")
 done
+nohup bash -c 'python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-sparse-multi "${dst_dev}" ${fifo_dir}/s*; echo \$? > "${recv_rc_file}"' >'${recv_log}' 2>&1 </dev/null &
+EOF
 
-for (( k=0; k<N; k++ )); do
-    ssh -i "\${KEY_PREFIX}-s\${k}" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -c aes128-gcm@openssh.com "root@\${SRC_IP}" > "\$FIFO_DIR/s\${k}" &
+    # Generate N ephemeral keys on src_host and authorize forced FIFO writers on dst_host
+    local auth_lines="" k pubkey
+    for (( k=0; k<n_streams; k++ )); do
+        pubkey="$(ssh_run "$src_host" "rm -f '${key_prefix}-s${k}' '${key_prefix}-s${k}.pub'; ssh-keygen -q -t ed25519 -N '' -C '${tag}-s${k}' -f '${key_prefix}-s${k}' && cat '${key_prefix}-s${k}.pub'")"
+        [[ -n "$pubkey" ]] || { log "ERROR" "Keygen failed for stripe ${k}"; return 1; }
+        auth_lines+="from=\"${src_ip}\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command=\"cat > ${fifo_dir}/s${k}\" ${pubkey}"$'\n'
+    done
+    printf '%s' "$auth_lines" | ssh_run "$dst_host" "mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
+
+    # Push N parallel striped streams directly from src_host -> dst_ip:22
+    local send_rc=0
+    if ! ssh_run "$src_host" "bash -se" <<EOF
+set -euo pipefail
+PIDS=()
+for (( k=0; k<${n_streams}; k++ )); do
+    (
+        set -o pipefail
+        python3 /tmp/blocksync-zvol.py ${dbg_bs} send-sparse --stripe "\${k}/${n_streams}" '${src_dev}' \
+          | ssh -i "${key_prefix}-s\${k}" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -c aes128-gcm@openssh.com "root@${dst_ip}"
+    ) &
     PIDS+=(\$!)
 done
-
-python3 /tmp/blocksync-zvol.py \$DBG_BS recv-sparse-multi "\$DST_DEV" "\${FIFOS[@]}"
 RC=0
 for p in "\${PIDS[@]}"; do
     wait "\$p" || RC=1
@@ -789,15 +789,19 @@ done
 exit \$RC
 EOF
     then
-        rc=1
+        send_rc=1
     fi
 
-    # Immediately revoke all N ephemeral keys on src_host and delete private keys on dst_host
-    ssh_run "$src_host" "{ grep -vF '${tag}' /root/.ssh/authorized_keys || true; } > /root/.ssh/authorized_keys.tmp && mv /root/.ssh/authorized_keys.tmp /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys" || true
-    ssh_run "$dst_host" "rm -f '${key_prefix}'-s* && rm -rf '${fifo_dir}'" || true
+    # Wait for recv-sparse-multi to finish fsync + verify all N stripe Merkles
+    local recv_rc=1
+    recv_rc="$(ssh_run "$dst_host" "for i in \$(seq 1 120); do [ -f '${recv_rc_file}' ] && break; sleep 0.5; done; cat '${recv_log}' >&2; cat '${recv_rc_file}' 2>/dev/null || echo 1")"
 
-    if [[ "$rc" -ne 0 ]]; then
-        log "ERROR" "Direct 10GbE ${n_streams}x-SSH stream failed (rc=${rc})"
+    # Revoke ephemeral keys & cleanup temp files on both hosts
+    ssh_run "$dst_host" "{ grep -vF '${tag}' /root/.ssh/authorized_keys || true; } > /root/.ssh/authorized_keys.tmp && mv /root/.ssh/authorized_keys.tmp /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && rm -rf '${fifo_dir}' '${recv_log}' '${recv_rc_file}'" || true
+    ssh_run "$src_host" "rm -f '${key_prefix}'-s*" || true
+
+    if [[ "$send_rc" -ne 0 || "$recv_rc" -ne 0 ]]; then
+        log "ERROR" "Direct 10GbE ${n_streams}x-SSH push failed (send_rc=${send_rc}, recv_rc=${recv_rc})"
         return 1
     fi
     return 0
