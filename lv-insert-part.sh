@@ -468,8 +468,20 @@ run_insert_partition() {
 	CLEANUP_MNT_NEW="$MNT_NEW"
 	CLEANUP_MNT_SNAP="$MNT_SNAP"
 
+	# Replay journal and verify snapshot consistency before rsync (avoids EFSCORRUPTED on dirty shutdown)
+	if command -v e2fsck >/dev/null 2>&1; then
+		log "INFO" "Replaying journal / checking snapshot $SNAP_DEV with e2fsck -p..."
+		fsck_rc=0
+		e2fsck -p "$SNAP_DEV" || fsck_rc=$?
+		if [ "$fsck_rc" -ge 4 ]; then
+			log "WARNING" "e2fsck -p returned $fsck_rc; running e2fsck -f -y on snapshot $SNAP_DEV..."
+			e2fsck -f -y "$SNAP_DEV" || fsck_rc=$?
+			[ "$fsck_rc" -lt 4 ] || die "e2fsck failed on snapshot $SNAP_DEV (rc=$fsck_rc)."
+		fi
+	fi
+
 	mount "$LV_DEV" "$MNT_NEW" -o offset=1048576
-	mount -o ro,noload "$SNAP_DEV" "$MNT_SNAP"
+	mount -o ro "$SNAP_DEV" "$MNT_SNAP"
 
 	log "INFO" "Syncing filesystem contents from $SNAP_DEV to partitioned $LV_DEV..."
 	if ! rsync -raHX --numeric-ids --sparse "$MNT_SNAP/" "$MNT_NEW/"; then
