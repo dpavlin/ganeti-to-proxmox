@@ -408,6 +408,9 @@ PY
     [[ "$GNT_STATUS" != "running" ]] && stopped_flag="--stopped"
     local dbg_py=""
     [[ "$DEBUG" == true ]] && dbg_py="--debug"
+    local pin_primary="${OVERRIDE_NODE:-$existing_node}"
+    local -a pin_args=()
+    [[ -n "$pin_primary" ]] && pin_args=(--pin-primary "$pin_primary")
 
     local place_out
     place_out="$("$PLACE_PY" \
@@ -419,6 +422,7 @@ PY
         --ram-mb "$GNT_MAXMEM" \
         --disk-mb "$GNT_DISK_TOTAL_MB" \
         --pool "$TARGET_POOL" \
+        "${pin_args[@]}" \
         $stopped_flag $dbg_py)"
 
     local PLACE_VMID="" PLACE_PRIMARY="" PLACE_REPLICA=""
@@ -437,7 +441,10 @@ PY
         REPLICA_NODE=""
     else
         REPLICA_NODE="${OVERRIDE_REPLICA:-$PLACE_REPLICA}"
-        [[ "$REPLICA_NODE" == "$TARGET_NODE" ]] && REPLICA_NODE=""
+        if [[ "$REPLICA_NODE" == "$TARGET_NODE" ]]; then
+            REPLICA_NODE="$PLACE_PRIMARY"
+            [[ "$REPLICA_NODE" == "$TARGET_NODE" ]] && REPLICA_NODE=""
+        fi
     fi
 
     TARGET_CPU="${OVERRIDE_CPU:-kvm64}"

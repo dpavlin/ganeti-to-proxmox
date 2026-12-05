@@ -182,7 +182,7 @@ def allocate_vmid(inst_name, pool, used_vmids):
 
 
 def select_nodes(nodes, inst_name, vcpus, ram_mb, disk_mb, is_running=True,
-                 debug_enabled=False):
+                 debug_enabled=False, pin_primary=None):
     ram_bytes = int(ram_mb) * 1024 * 1024
     disk_bytes = int(disk_mb) * 1024 * 1024
     add_cpu = 0.75 * vcpus if is_running else 0.0
@@ -224,7 +224,11 @@ def select_nodes(nodes, inst_name, vcpus, ram_mb, disk_mb, is_running=True,
         raise RuntimeError("No eligible PVE node with sufficient live RAM/ZFS headroom")
 
     scored.sort()
-    primary = scored[0][1]
+    if pin_primary and pin_primary in nodes:
+        primary = pin_primary
+        log("DEBUG", "  pinned primary={} (best scored was {})".format(primary, scored[0][1]), debug_enabled)
+    else:
+        primary = scored[0][1]
 
     # Pick replication partner: remaining online node with lowest total ZFS ratio
     rep_scored = []
@@ -273,6 +277,7 @@ def main():
     ap.add_argument("--disk-mb", type=int, default=10240)
     ap.add_argument("--pool", default="research", choices=sorted(VMID_RANGES.keys()))
     ap.add_argument("--stopped", action="store_true", help="Instance is ADMIN_down")
+    ap.add_argument("--pin-primary", help="Pin primary node (e.g. existing VM node) when selecting replica")
 
     # Batch simulation mode
     ap.add_argument("--plan-all", help="Simulate placement for all instances in ganeti instances-table.txt")
@@ -352,7 +357,8 @@ def main():
     vmid = allocate_vmid(args.vm, args.pool, used_vmids)
     primary, replica, scored = select_nodes(
         nodes, args.vm, args.vcpus, args.ram_mb, args.disk_mb,
-        is_running=(not args.stopped), debug_enabled=args.debug
+        is_running=(not args.stopped), debug_enabled=args.debug,
+        pin_primary=args.pin_primary
     )
     score_str = ",".join("{}:{:.4f}".format(n, s) for s, n in scored)
     print("PLACE_VMID={}".format(vmid))

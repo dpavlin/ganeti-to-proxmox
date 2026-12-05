@@ -189,7 +189,18 @@ assert len(vals) == 3, "Expected 3 nodes in ZFS summary"
 spread = (max(vals) - min(vals)) / max(vals)
 assert spread <= 0.05, "ZFS imbalance too high: {:.1%} ({})".format(spread, zfs_totals)
 
-print("pve-place.py: 37 VMs, VMID ranges, anti-affinity, ZFS spread={:.1%} OK".format(spread))
+# Verify --pin-primary always selects a valid distinct replica
+for pin in ("r1u34", "r1u36", "r1u38"):
+    pout = subprocess.check_output([
+        "python3", PLACE, "--resources", RES, "--vm", "pluton.ffzg.hr",
+        "--vcpus", "1", "--ram-mb", "1024", "--disk-mb", "6144",
+        "--pool", "infosl", "--pin-primary", pin
+    ]).decode("utf-8")
+    kv = dict(line.split("=", 1) for line in pout.splitlines() if "=" in line)
+    assert kv["PLACE_PRIMARY"] == pin, "pin-primary mismatch: {}".format(kv)
+    assert kv["PLACE_REPLICA"] and kv["PLACE_REPLICA"] != pin, "Invalid replica for pinned {}: {}".format(pin, kv)
+
+print("pve-place.py: 37 VMs, VMID ranges, anti-affinity, pin-primary, ZFS spread={:.1%} OK".format(spread))
 PY
     then
         ok "pve-place.py placement, VMID & anti-affinity invariants"
