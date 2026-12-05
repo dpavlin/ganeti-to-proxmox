@@ -761,22 +761,32 @@ phase_pass1() {
         ssh_run "$TARGET_NODE" "qm set '${TARGET_VMID}' --virtio${i} '${STORAGE}:${zvol_name},iothread=1,discard=on'"
         ssh_run "$TARGET_NODE" "udevadm settle 2>/dev/null || sleep 1; test -b '${zvol_dev}'"
 
-        log "INFO" "Disk ${i}: creating temporary read-only LVM snapshot ${snap_dev} (${SNAP_SIZE}) on ${GNT_PNODE_SHORT}..."
-        ssh_run "$GNT_PNODE_SHORT" "lvremove -f '${snap_dev}' 2>/dev/null || true; lvcreate -s -p r -L '${SNAP_SIZE}' -n '${snap_name}' '${src_lv}'"
+        local read_dev="$src_lv"
+        local created_snap=false
+        if [[ "$GNT_STATUS" == "running" ]]; then
+            log "INFO" "Disk ${i}: creating temporary read-only LVM snapshot ${snap_dev} (${SNAP_SIZE}) on ${GNT_PNODE_SHORT}..."
+            ssh_run "$GNT_PNODE_SHORT" "lvremove -f '${snap_dev}' 2>/dev/null || true; lvcreate -s -p r -L '${SNAP_SIZE}' -n '${snap_name}' '${src_lv}'"
+            read_dev="$snap_dev"
+            created_snap=true
+        else
+            log "INFO" "Disk ${i}: source is ${GNT_STATUS}; reading stopped LV ${src_lv} directly (no LVM snapshot needed)."
+        fi
 
-        log "INFO" "Disk ${i}: streaming sparse blocks directly ${GNT_PNODE_SHORT}:${snap_dev} -> ${TARGET_NODE}:${zvol_dev}..."
+        log "INFO" "Disk ${i}: streaming sparse blocks directly ${GNT_PNODE_SHORT}:${read_dev} -> ${TARGET_NODE}:${zvol_dev}..."
         local bs_rc=0
         cat "$BLOCKSYNC_PY" | ssh_run "$GNT_PNODE_SHORT" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
         cat "$BLOCKSYNC_PY" | ssh_run "$TARGET_NODE" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
 
         if ! stream_direct_ssh "$GNT_PNODE_SHORT" "$TARGET_NODE" \
-            "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-sparse '${snap_dev}'" \
+            "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-sparse '${read_dev}'" \
             "python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-sparse '${zvol_dev}'"; then
             bs_rc=1
         fi
 
-        log "INFO" "Disk ${i}: removing temporary LVM snapshot ${snap_dev} on ${GNT_PNODE_SHORT}..."
-        ssh_run "$GNT_PNODE_SHORT" "lvremove -f '${snap_dev}'"
+        if [[ "$created_snap" == true ]]; then
+            log "INFO" "Disk ${i}: removing temporary LVM snapshot ${snap_dev} on ${GNT_PNODE_SHORT}..."
+            ssh_run "$GNT_PNODE_SHORT" "lvremove -f '${snap_dev}'"
+        fi
         [[ "$bs_rc" -eq 0 ]] || die "Pass 1 sparse transfer failed for disk ${i}"
 
         log "INFO" "Disk ${i}: creating ZFS snapshot ${zvol_ds}@pass1..."
@@ -844,52 +854,52 @@ phase_cutover() {
         ssh_run "$TARGET_NODE" "zfs rollback -r '${zvol_ds}@pass1'"
     done
 
-    # Deploy blocksync-zvol.py to both ends before shutdown to minimize downtime
-    cat "$BLOCKSYNC_PY" | ssh_run "$GNT_PNODE_SHORT" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
-    cat "$BLOCKSYNC_PY" | ssh_run "$TARGET_NODE" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
-
-    # Pre-compute target @pass1 block hash manifests BEFORE stopping Ganeti VM (ZERO downtime!)
-    local dbg_bs=""
-    [[ "$DEBUG" == true ]] && dbg_bs="--debug"
-    for i in "${!_dsizes[@]}"; do
-        local zvol_dev="/dev/zvol/${STORAGE}/vm-${TARGET_VMID}-disk-${i}"
-        local man_local="${WORK_DIR}/disk${i}.pass1.hashes"
-        log "INFO" "Pre-hashing PVE ZVOL disk ${i} (VM still running on Ganeti)..."
-        "$KSSH" "${SSH_OPTS[@]}" "root@${TARGET_NODE}" "python3 /tmp/blocksync-zvol.py ${dbg_bs} hash-blocks '${zvol_dev}'" > "$man_local"
-        # Ship tiny hash manifest to both Ganeti primary and PVE target
-        cat "$man_local" | ssh_run "$GNT_PNODE_SHORT" "cat > /tmp/mig-${TARGET_VMID}-d${i}.hashes"
-        cat "$man_local" | ssh_run "$TARGET_NODE" "cat > /tmp/mig-${TARGET_VMID}-d${i}.hashes"
-    done
-
-    # START DOWNTIME WINDOW
+    # START DOWNTIME WINDOW (skip redundant delta sync if instance was already ADMIN_down)
     local t_down_start t_down_end downtime_s
     t_down_start="$(date +%s)"
 
     if [[ "$GNT_STATUS" == "running" ]]; then
+        # Deploy blocksync-zvol.py to both ends before shutdown to minimize downtime
+        cat "$BLOCKSYNC_PY" | ssh_run "$GNT_PNODE_SHORT" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
+        cat "$BLOCKSYNC_PY" | ssh_run "$TARGET_NODE" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
+
+        # Pre-compute target @pass1 block hash manifests BEFORE stopping Ganeti VM (ZERO downtime!)
+        local dbg_bs=""
+        [[ "$DEBUG" == true ]] && dbg_bs="--debug"
+        for i in "${!_dsizes[@]}"; do
+            local zvol_dev="/dev/zvol/${STORAGE}/vm-${TARGET_VMID}-disk-${i}"
+            local man_local="${WORK_DIR}/disk${i}.pass1.hashes"
+            log "INFO" "Pre-hashing PVE ZVOL disk ${i} (VM still running on Ganeti)..."
+            "$KSSH" "${SSH_OPTS[@]}" "root@${TARGET_NODE}" "python3 /tmp/blocksync-zvol.py ${dbg_bs} hash-blocks '${zvol_dev}'" > "$man_local"
+            cat "$man_local" | ssh_run "$GNT_PNODE_SHORT" "cat > /tmp/mig-${TARGET_VMID}-d${i}.hashes"
+            cat "$man_local" | ssh_run "$TARGET_NODE" "cat > /tmp/mig-${TARGET_VMID}-d${i}.hashes"
+        done
+
+        t_down_start="$(date +%s)"
         log "INFO" "Shutting down Ganeti instance ${INSTANCE_FQDN} cleanly (timeout 120s)..."
         ssh_run "$GANETI_MASTER" "gnt-instance shutdown --timeout=120 '${INSTANCE_FQDN}'"
         local cur_state
         cur_state="$(ssh_run "$GANETI_MASTER" "gnt-instance list --no-headers -o status '${INSTANCE_FQDN}'" | tr -d ' \r\n')"
         [[ "$cur_state" == "ADMIN_down" ]] || die "Ganeti instance did not reach ADMIN_down (status=$cur_state); aborting cutover!"
+
+        # Pass 2 delta sync + Merkle SHA-256 verification for every disk
+        for i in "${!_dsizes[@]}"; do
+            local src_lv="/dev/${_lvs[$i]}"
+            local zvol_ds="${STORAGE}/vm-${TARGET_VMID}-disk-${i}"
+            local zvol_dev="/dev/zvol/${zvol_ds}"
+            local man_remote="/tmp/mig-${TARGET_VMID}-d${i}.hashes"
+
+            log "INFO" "Disk ${i}: running direct 10GbE 4 MiB SHA-256 delta sync ${GNT_PNODE_SHORT}:${src_lv} -> ${TARGET_NODE}:${zvol_dev}..."
+            stream_direct_ssh "$GNT_PNODE_SHORT" "$TARGET_NODE" \
+                "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-delta '${src_lv}' '${man_remote}'" \
+                "python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-delta '${zvol_dev}' '${man_remote}'"
+
+            ssh_run "$GNT_PNODE_SHORT" "rm -f '${man_remote}'"
+            ssh_run "$TARGET_NODE" "rm -f '${man_remote}'"
+        done
     else
-        log "INFO" "Ganeti instance ${INSTANCE_FQDN} is already ${GNT_STATUS}."
+        log "INFO" "Ganeti instance ${INSTANCE_FQDN} is ${GNT_STATUS}; @pass1 is already an exact cold copy (skipping Pass-2 delta sync)."
     fi
-
-    # Pass 2 delta sync + Merkle SHA-256 verification for every disk
-    for i in "${!_dsizes[@]}"; do
-        local src_lv="/dev/${_lvs[$i]}"
-        local zvol_ds="${STORAGE}/vm-${TARGET_VMID}-disk-${i}"
-        local zvol_dev="/dev/zvol/${zvol_ds}"
-        local man_remote="/tmp/mig-${TARGET_VMID}-d${i}.hashes"
-
-        log "INFO" "Disk ${i}: running direct 10GbE 4 MiB SHA-256 delta sync ${GNT_PNODE_SHORT}:${src_lv} -> ${TARGET_NODE}:${zvol_dev}..."
-        stream_direct_ssh "$GNT_PNODE_SHORT" "$TARGET_NODE" \
-            "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-delta '${src_lv}' '${man_remote}'" \
-            "python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-delta '${zvol_dev}' '${man_remote}'"
-
-        ssh_run "$GNT_PNODE_SHORT" "rm -f '${man_remote}'"
-        ssh_run "$TARGET_NODE" "rm -f '${man_remote}'"
-    done
 
     # Apply Path A on freshly synced ZVOL if required
     if [[ "$NEED_PATH_A" == "true" ]]; then
