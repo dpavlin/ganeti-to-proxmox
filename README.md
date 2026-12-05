@@ -1,6 +1,9 @@
-# Ganeti VM Kernel Migration & Distribution Upgrade Tooling
+# Ganeti VM Kernel Migration, Proxmox Evacuation & Distribution Upgrade Tooling
 
-This repository provides automated scripts and documentation for migrating Ganeti KVM virtual machines from legacy host-provided kernels to self-contained, internal kernels with GRUB bootloaders, as well as executing verified multi-stage Debian distribution upgrades.
+This repository provides automated scripts and documentation for:
+1. Migrating Ganeti KVM instances (`libng`) to Proxmox VE (`proxmox-cluster`) with minimized downtime, automatic cluster balancing, and continuous `zamd` rsync-to-ZFS backups.
+2. Migrating Ganeti KVM instances from legacy host-provided kernels to self-contained internal kernels with GRUB bootloaders.
+3. Executing verified multi-stage Debian distribution upgrades.
 
 ---
 
@@ -8,7 +11,13 @@ This repository provides automated scripts and documentation for migrating Ganet
 
 | Script | Purpose | Execution Context |
 | :--- | :--- | :--- |
-| [`migrate-to-kernel.sh`](file:///home/dpavlin/ganeti/migrate-to-kernel.sh) | End-to-end Ganeti VM migration orchestrator from host kernel to internal kernel | Cluster master / Workstation |
+| [`migrate-ganeti-to-pve.sh`](migrate-ganeti-to-pve.sh) | End-to-end 2-pass Ganeti &rarr; Proxmox VE VM migration orchestrator (4×-SSH sequential ZVOL push, Path-A GRUB, `pvesr`, rollback) | Workstation |
+| [`pve-place.py`](pve-place.py) | Usage-aware automatic Proxmox node/replica placement & VMID allocator (transient-excluded, LXC-aware, anti-affinity) | Workstation |
+| [`blocksync-zvol.py`](blocksync-zvol.py) | Zero-dependency Python 3.5+ pipelined 4-stripe sequential ZVOL streamer & 4-worker SHA-256 delta sync | Ganeti / PVE nodes |
+| [`inventory-migration.sh`](inventory-migration.sh) | Read-only Ganeti + Proxmox + LVM snapshot inventory collector (`remote/migration-inventory/`) | Workstation |
+| [`pve-zvol-snap-shell.sh`](pve-zvol-snap-shell.sh) | Proxmox ZFS-clone backup mount helper compatible with `zamd:/srv/zfs-tools/rsync-ganeti.sh` | `zamd` backup server |
+| [`test-migration-tools.sh`](test-migration-tools.sh) | Local automated regression test suite (`blocksync-zvol.py`, `pve-place.py`, script syntax) | Workstation |
+| [`migrate-to-kernel.sh`](migrate-to-kernel.sh) | End-to-end Ganeti VM migration orchestrator from host kernel to internal kernel | Cluster master / Workstation |
 | [`lv-insert-part.sh`](file:///home/dpavlin/ganeti/lv-insert-part.sh) | Injects MBR partition table into unpartitioned ext4 logical volumes at a 1 MiB offset | Ganeti Primary Node (LVM LV host) |
 | [`test-ovpn-services.sh`](file:///home/dpavlin/ganeti/test-ovpn-services.sh) | 32-point non-destructive test suite verifying OpenVPN services, networking, NAT, and backends | Target instance or Workstation |
 | [`upgrade-ovpn.sh`](file:///home/dpavlin/ganeti/upgrade-ovpn.sh) | Multi-stage Debian distribution upgrade (Debian 9 Stretch &rarr; 10 Buster &rarr; 11 Bullseye &rarr; 12 Bookworm &rarr; 13 Trixie) | Cluster master / Workstation |
@@ -107,11 +116,38 @@ To upgrade an instance across Debian releases while maintaining disk headroom (e
 
 Each stage automatically runs `./test-ovpn-services.sh` after rebooting into the new kernel before progressing.
 
+### D. Migrating a Ganeti VM to Proxmox VE
+
+```bash
+# Preview cluster-wide placement & projected post-migration balance
+./pve-place.py --pve-host r1u36 --plan-all remote/migration-inventory/ganeti-lib30/instances-table.txt
+
+# Non-destructive dry-run for a target instance
+./migrate-ganeti-to-pve.sh <instance-fqdn> --dry-run --debug
+
+# Zero-downtime Pass 1 (4x-SSH sequential ZVOL push + @pass1 + Path-A GRUB if needed)
+./migrate-ganeti-to-pve.sh <instance-fqdn> --phase pass1 --debug
+
+# Zero-downtime isolated boot test (all NICs link_down=1)
+./migrate-ganeti-to-pve.sh <instance-fqdn> --phase testboot --skip-inspect
+./migrate-ganeti-to-pve.sh <instance-fqdn> --phase testboot-clean --skip-inspect
+
+# Minimized-downtime cutover (shutdown -> 4 MiB SHA-256 delta -> start PVE + pvesr)
+./migrate-ganeti-to-pve.sh <instance-fqdn> --phase cutover --skip-inspect --debug
+
+# Local automated regression suite
+./test-migration-tools.sh
+```
+
+For full architecture, VLAN rules (`br0002 -> tag=1`), Path-A GRUB handling, rollback, and `zamd` rsync-to-ZFS backup integration, see [`GANETI-TO-PROXMOX-GUIDE.md`](GANETI-TO-PROXMOX-GUIDE.md).
+
 ---
 
 ## Documentation Index
 
-- [`GANETI-KERNEL-MIGRATION.md`](file:///home/dpavlin/ganeti/GANETI-KERNEL-MIGRATION.md): Deep-dive technical guide for partition insertion, DRBD unbinding/rebinding, and GRUB setup.
-- [`OVPN-UPGRADE-GUIDE.md`](file:///home/dpavlin/ganeti/OVPN-UPGRADE-GUIDE.md): Staged distribution upgrade procedures, repository configurations, Perl/LDAP authentication changes, and disk space management.
-- [`DOT1X-UPGRADE-PLAN.md`](file:///home/dpavlin/ganeti/DOT1X-UPGRADE-PLAN.md): Edge 802.1X RADIUS operational guide, maintenance constraints, and staged upgrade roadmap.
-- [`remote/`](file:///home/dpavlin/ganeti/remote/): Archived infrastructure state, configuration backups, and post-upgrade verification captures.
+- [`GANETI-TO-PROXMOX-GUIDE.md`](GANETI-TO-PROXMOX-GUIDE.md): Operational runbook and architecture reference for Ganeti &rarr; Proxmox VE evacuation and `zamd` rsync-to-ZFS backups.
+- [`GANETI-TO-PROXMOX-PLAN.md`](GANETI-TO-PROXMOX-PLAN.md): Approved migration plan, cluster inventory analysis, VMID/pool/tag conventions, placement model, and 5-wave roadmap.
+- [`GANETI-KERNEL-MIGRATION.md`](GANETI-KERNEL-MIGRATION.md): Deep-dive technical guide for partition insertion, DRBD unbinding/rebinding, and GRUB setup.
+- [`OVPN-UPGRADE-GUIDE.md`](OVPN-UPGRADE-GUIDE.md): Staged distribution upgrade procedures, repository configurations, Perl/LDAP authentication changes, and disk space management.
+- [`DOT1X-UPGRADE-PLAN.md`](DOT1X-UPGRADE-PLAN.md): Edge 802.1X RADIUS operational guide, maintenance constraints, and staged upgrade roadmap.
+- [`remote/`](remote/): Archived infrastructure state, configuration backups, and post-migration/post-upgrade verification captures.
