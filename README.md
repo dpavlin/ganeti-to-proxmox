@@ -48,9 +48,22 @@ The [`lv-insert-part.sh`](file:///home/dpavlin/ganeti/lv-insert-part.sh) script 
 ### A. Migrating a Ganeti VM to Internal Kernel
 
 ```bash
-# Migrate an instance end-to-end (stops instance, injects partition, installs kernel/GRUB, restores DRBD)
+# Non-destructive dry-run: inspects live VM via temporary read-only LVM snapshot
+# (no VM downtime, no guest SSH needed; checks packages, GRUB, fstab, QEMU cpu_type, serial_speed)
+./migrate-to-kernel.sh <instance-name> --dry-run
+
+# Standard migration (with root SSH access to the VM)
 ./migrate-to-kernel.sh <instance-name>
+
+# Offline chroot migration (NO account/SSH on target VM required;
+# requires grub-pc, grub-pc-bin, and linux-image-* already installed in guest)
+./migrate-to-kernel.sh <instance-name> --chroot
 ```
+
+Low-level primary-node script ([`lv-insert-part.sh`](file:///home/dpavlin/ganeti/lv-insert-part.sh)) flags:
+- `--dry-run [--snap-size 2G]`: read-only LVM snapshot inspection of the target LV.
+- `--install-grub`: after partitioning, attaches LV via `losetup -P`, runs `grub-install --target=i386-pc` and `update-grub` inside chroot, and verifies `core.img` + `insmod part_msdos`.
+- `--grub-only`: runs chroot GRUB installation only on an already-partitioned LV.
 
 For manual step-by-step instructions or troubleshooting, refer to [`GANETI-KERNEL-MIGRATION.md`](file:///home/dpavlin/ganeti/GANETI-KERNEL-MIGRATION.md).
 
