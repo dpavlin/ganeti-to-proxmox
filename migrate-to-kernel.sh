@@ -778,7 +778,7 @@ step_8_restore_drbd() {
 
     if [[ "$DRY_RUN" == true ]]; then
         log "DRY-RUN" "Would execute on $MASTER_NODE: gnt-instance stop $INSTANCE_NAME"
-        log "DRY-RUN" "Would execute on $MASTER_NODE: gnt-instance modify -t drbd -n $SECONDARY_NODE_SHORT $INSTANCE_NAME"
+        log "DRY-RUN" "Would execute on $MASTER_NODE: gnt-instance modify --no-wait-for-sync -t drbd -n $SECONDARY_NODE_SHORT $INSTANCE_NAME"
         log "DRY-RUN" "Would execute on $MASTER_NODE: gnt-instance start $INSTANCE_NAME"
         return 0
     fi
@@ -786,8 +786,8 @@ step_8_restore_drbd() {
     log "INFO" "Stopping instance $INSTANCE_NAME for DRBD conversion..."
     "$KSSH" "root@$MASTER_NODE" "gnt-instance stop $INSTANCE_NAME"
 
-    log "INFO" "Converting disk template to drbd with secondary node $SECONDARY_NODE_SHORT..."
-    "$KSSH" "root@$MASTER_NODE" "gnt-instance modify -t drbd -n $SECONDARY_NODE_SHORT $INSTANCE_NAME"
+    log "INFO" "Converting disk template to drbd (--no-wait-for-sync) with secondary node $SECONDARY_NODE_SHORT..."
+    "$KSSH" "root@$MASTER_NODE" "gnt-instance modify --no-wait-for-sync -t drbd -n $SECONDARY_NODE_SHORT $INSTANCE_NAME"
 
     log "INFO" "Starting instance $INSTANCE_NAME..."
     "$KSSH" "root@$MASTER_NODE" "gnt-instance start $INSTANCE_NAME"
