@@ -335,6 +335,7 @@ PY
     INSPECT_PART_STATUS="unknown"
     INSPECT_NEWEST_KERNEL="unknown"
     INSPECT_HAS_GRUB_I386="unknown"
+    INSPECT_HAS_GRUB_CFG="unknown"
     INSPECT_HAS_INSMOD_MSDOS="unknown"
     INSPECT_OS_PRETTY="unknown"
     INSPECT_FS_USED="unknown"
@@ -351,7 +352,7 @@ PY
             if cat "$LV_INSPECT_SH" | "$KSSH" "${SSH_OPTS[@]}" "root@${GNT_PNODE_SHORT}" "sh -s -- --dry-run --snap-size ${SNAP_SIZE} ${dbg_f} /dev/${first_lv}" > "${WORK_DIR}/lvm-inspect-disk0.txt" 2> "${WORK_DIR}/lvm-inspect-disk0.err"; then
                 while IFS='=' read -r k v; do
                     case "$k" in
-                        INSPECT_PART_STATUS|INSPECT_NEWEST_KERNEL|INSPECT_HAS_GRUB_I386|INSPECT_HAS_INSMOD_MSDOS|INSPECT_OS_PRETTY|INSPECT_FS_USED|INSPECT_FS_PCT)
+                        INSPECT_PART_STATUS|INSPECT_NEWEST_KERNEL|INSPECT_HAS_GRUB_I386|INSPECT_HAS_GRUB_CFG|INSPECT_HAS_INSMOD_MSDOS|INSPECT_OS_PRETTY|INSPECT_FS_USED|INSPECT_FS_PCT)
                             printf -v "$k" '%s' "$v" ;;
                     esac
                 done < "${WORK_DIR}/lvm-inspect-disk0.txt"
@@ -362,12 +363,15 @@ PY
         fi
     fi
 
-    # Detect Path A need (host-kernel, unpartitioned, or missing GRUB core.img/part_msdos)
+    # Detect Path A need (host-kernel, unpartitioned, or missing grub.cfg)
+    # Note: Debian 5/6 (GRUB 1.97/1.98) stores core.img in /boot/grub/core.img
+    # rather than /boot/grub/i386-pc/core.img, so do not trigger Path A on VMs
+    # already booting an internal kernel with an existing partition table & grub.cfg.
     if [[ "$GNT_OS_FAMILY" == "linux" ]]; then
         if [[ "$INSPECT_PART_STATUS" == "unpartitioned" ]] || [[ -n "$GNT_KERNEL_PATH" && "$GNT_ROOT_PATH" == "/dev/vda" ]]; then
             NEED_PATH_A="true"
             PATH_A_ACTION="partition-and-grub"
-        elif [[ -n "$GNT_KERNEL_PATH" ]] || [[ "$INSPECT_HAS_GRUB_I386" == "0" ]] || [[ "$INSPECT_HAS_INSMOD_MSDOS" == "0" ]]; then
+        elif [[ -n "$GNT_KERNEL_PATH" ]] || [[ "$INSPECT_HAS_GRUB_CFG" == "0" ]]; then
             NEED_PATH_A="true"
             PATH_A_ACTION="grub-only"
         fi
@@ -588,12 +592,16 @@ mount --bind /proc "\$MNT_DST/proc"
 mount --bind /sys "\$MNT_DST/sys"
 [ -d "\$MNT_DST/run" ] && mount --bind /run "\$MNT_DST/run"
 
-chroot "\$MNT_DST" /usr/sbin/grub-install --target=i386-pc "\$LOOP_DEV"
+if chroot "\$MNT_DST" /usr/sbin/grub-install --help 2>&1 | grep -q -- '--target'; then
+    chroot "\$MNT_DST" /usr/sbin/grub-install --target=i386-pc "\$LOOP_DEV"
+else
+    chroot "\$MNT_DST" /usr/sbin/grub-install --no-floppy "\$LOOP_DEV"
+fi
 rm -f "\$MNT_DST/boot/grub/device.map"
 chroot "\$MNT_DST" /usr/bin/env GRUB_DISABLE_OS_PROBER=true /usr/sbin/update-grub
 
-test -f "\$MNT_DST/boot/grub/i386-pc/core.img"
-grep -q 'insmod part_msdos' "\$MNT_DST/boot/grub/grub.cfg"
+test -f "\$MNT_DST/boot/grub/i386-pc/core.img" || test -f "\$MNT_DST/boot/grub/core.img"
+grep -qE 'insmod (part_msdos|pc)' "\$MNT_DST/boot/grub/grub.cfg"
 grep -q 'vmlinuz-' "\$MNT_DST/boot/grub/grub.cfg"
 sync
 echo "[path-a] Partition + GRUB install VERIFIED on \$ZVOL_DEV"
@@ -627,12 +635,16 @@ mount --bind /proc "\$MNT/proc"
 mount --bind /sys "\$MNT/sys"
 [ -d "\$MNT/run" ] && mount --bind /run "\$MNT/run"
 
-chroot "\$MNT" /usr/sbin/grub-install --target=i386-pc "\$LOOP_DEV"
+if chroot "\$MNT" /usr/sbin/grub-install --help 2>&1 | grep -q -- '--target'; then
+    chroot "\$MNT" /usr/sbin/grub-install --target=i386-pc "\$LOOP_DEV"
+else
+    chroot "\$MNT" /usr/sbin/grub-install --no-floppy "\$LOOP_DEV"
+fi
 rm -f "\$MNT/boot/grub/device.map"
 chroot "\$MNT" /usr/bin/env GRUB_DISABLE_OS_PROBER=true /usr/sbin/update-grub
 
-test -f "\$MNT/boot/grub/i386-pc/core.img"
-grep -q 'insmod part_msdos' "\$MNT/boot/grub/grub.cfg"
+test -f "\$MNT/boot/grub/i386-pc/core.img" || test -f "\$MNT/boot/grub/core.img"
+grep -qE 'insmod (part_msdos|pc)' "\$MNT/boot/grub/grub.cfg"
 grep -q 'vmlinuz-' "\$MNT/boot/grub/grub.cfg"
 sync
 echo "[path-a] GRUB chroot install VERIFIED on \$ZVOL_DEV"
