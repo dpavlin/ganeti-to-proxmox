@@ -1,0 +1,931 @@
+#!/bin/bash
+# ==============================================================================
+# migrate-ganeti-to-pve.sh
+# Minimized-downtime Ganeti -> Proxmox VE VM migration orchestrator.
+#
+# Implements the approved plan in GANETI-TO-PROXMOX-PLAN.md:
+#   - Usage-aware automatic PVE node & replica placement via pve-place.py
+#   - Exact virtio disk, MAC, VLAN (br0002 -> tag=1; brNNNN -> tag=N, firewall=0)
+#   - Full Ganeti metadata/user-data preservation in PVE description, pool, tags
+#   - 2-pass block transfer (Pass 1 live LVM snapshot -> sparse PVE ZVOL;
+#     offline testboot with link_down=1; Pass 2 shutdown -> 4 MiB SHA-256
+#     block-delta sync + Merkle verification -> cutover + pvesr replication)
+#   - Path A: offline MBR + GRUB conversion on the PVE ZVOL copy (Ganeti LV untouched)
+# ==============================================================================
+
+set -eo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KSSH="${KSSH:-$(command -v kssh 2>/dev/null || echo /home/dpavlin/bin/kssh)}"
+PLACE_PY="${SCRIPT_DIR}/pve-place.py"
+BLOCKSYNC_PY="${SCRIPT_DIR}/blocksync-zvol.py"
+LV_INSPECT_SH="${SCRIPT_DIR}/lv-insert-part.sh"
+
+GANETI_MASTER="lib30"
+PVE_API_HOST="r1u36"
+STORAGE="zfs"
+SNAP_SIZE="2G"
+REPLICATION_SCHEDULE="*/15"
+
+INSTANCE_INPUT=""
+PHASE=""
+INIT_PVE=false
+DRY_RUN=false
+SKIP_INSPECT=false
+SKIP_REPLICATION=false
+FORCE=false
+DEBUG=false
+
+# Optional explicit overrides (empty = automatic via pve-place.py)
+OVERRIDE_VMID=""
+OVERRIDE_NODE=""
+OVERRIDE_REPLICA=""
+OVERRIDE_POOL=""
+OVERRIDE_CPU=""
+
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
+
+log() {
+    local level="$1"; shift
+    printf '[%s] [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$level" "$*" >&2
+}
+
+debug() {
+    if [[ "$DEBUG" == true ]]; then
+        log "DEBUG" "$*"
+    fi
+}
+
+die() {
+    log "FATAL" "$*"
+    exit 1
+}
+
+usage() {
+    cat <<EOF
+Usage:
+  $0 --init-pve [--pve <host>] [--debug]
+  $0 <instance_name> [OPTIONS]
+
+Options:
+  --phase <name>        Migration phase to execute:
+                          dry-run        Inspect & print full plan (no remote writes; same as --dry-run)
+                          pass1          Live LVM snapshot -> sparse ZVOL + @pass1 + Path-A GRUB
+                          testboot       Start PVE VM with link_down=1 for offline boot verification
+                          testboot-clean Stop PVE VM and rollback ZVOLs to @pass1
+                          cutover        Shutdown Ganeti VM -> delta sync -> SHA-256 verify -> start PVE + pvesr
+                          rollback       Stop PVE VM (link_down=1) and restart untouched Ganeti VM
+  --dry-run             Shorthand for --phase dry-run (strictly read-only)
+  --init-pve            Create PVE pools (infosl, library, research, archive) and tag colors
+  --ganeti <host>       Ganeti master node (default: $GANETI_MASTER)
+  --pve <host>          Proxmox cluster entry node for API queries (default: $PVE_API_HOST)
+  --storage <name>      Target PVE ZFS storage name (default: $STORAGE)
+  --vmid <id>           Override auto-allocated VMID
+  --node <pve_node>     Override auto-placed primary PVE node
+  --replica <pve_node>  Override auto-placed pvesr replica node ('none' to disable)
+  --pool <pool>         Override auto-selected PVE pool (infosl|library|research|archive)
+  --cpu <type>          Override QEMU CPU type (default: kvm64)
+  --snap-size <size>    Ganeti LVM COW snapshot size for Pass 1 (default: $SNAP_SIZE)
+  --skip-inspect        Skip read-only LVM snapshot guest inspection on disk0
+  --skip-replication    Skip pvesr ZFS replication setup during cutover
+  --force               Allow overwriting existing ZVOLs during pass1
+  --debug, -v           Enable verbose debug logging
+  --help, -h            Show this help message
+EOF
+    exit 0
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --init-pve)         INIT_PVE=true; shift ;;
+        --phase)            PHASE="$2"; shift 2 ;;
+        --dry-run)          DRY_RUN=true; PHASE="dry-run"; shift ;;
+        --ganeti)           GANETI_MASTER="$2"; shift 2 ;;
+        --pve)              PVE_API_HOST="$2"; shift 2 ;;
+        --storage)          STORAGE="$2"; shift 2 ;;
+        --vmid)             OVERRIDE_VMID="$2"; shift 2 ;;
+        --node)             OVERRIDE_NODE="$2"; shift 2 ;;
+        --replica)          OVERRIDE_REPLICA="$2"; shift 2 ;;
+        --pool)             OVERRIDE_POOL="$2"; shift 2 ;;
+        --cpu)              OVERRIDE_CPU="$2"; shift 2 ;;
+        --snap-size)        SNAP_SIZE="$2"; shift 2 ;;
+        --skip-inspect)     SKIP_INSPECT=true; shift ;;
+        --skip-replication) SKIP_REPLICATION=true; shift ;;
+        --force)            FORCE=true; shift ;;
+        --debug|-v)         DEBUG=true; shift ;;
+        --help|-h)          usage ;;
+        -*)                 die "Unknown option: $1" ;;
+        *)
+            [[ -z "$INSTANCE_INPUT" ]] || die "Unexpected extra positional arg: $1"
+            INSTANCE_INPUT="$1"; shift ;;
+    esac
+done
+
+[[ -x "$KSSH" ]] || die "kssh not executable at: $KSSH"
+[[ -x "$PLACE_PY" ]] || die "pve-place.py missing or not executable: $PLACE_PY"
+[[ -x "$BLOCKSYNC_PY" ]] || die "blocksync-zvol.py missing or not executable: $BLOCKSYNC_PY"
+
+ssh_run() {
+    local host="$1"; shift
+    debug "SSH root@${host}: $*"
+    "$KSSH" "${SSH_OPTS[@]}" "root@${host}" "$@"
+}
+
+# ==============================================================================
+# One-time PVE cluster preparation (--init-pve)
+# ==============================================================================
+init_pve_cluster() {
+    log "INFO" "Initializing Proxmox VE pools and tag styles via root@${PVE_API_HOST}..."
+
+    local existing_pools
+    existing_pools="$(ssh_run "$PVE_API_HOST" "pvesh get /pools --output-format json" | python3 -c 'import sys,json; print(" ".join(p["poolid"] for p in json.load(sys.stdin)))')"
+    debug "Existing PVE pools: ${existing_pools:-none}"
+
+    local pool comment
+    for entry in \
+        "infosl:Core IT & infosl-managed infrastructure VMs (migrated from Ganeti)" \
+        "library:Library, Koha, vbz, rot13.org VMs (migrated from Ganeti)" \
+        "research:Departmental & faculty user-owned VMs (migrated from Ganeti)" \
+        "archive:Stopped / legacy archival VMs (Ganeti ADMIN_down holds)"; do
+        pool="${entry%%:*}"
+        comment="${entry#*:}"
+        if [[ " $existing_pools " == *" $pool "* ]]; then
+            log "INFO" "  Pool '$pool' already exists."
+        else
+            log "INFO" "  Creating pool '$pool'..."
+            ssh_run "$PVE_API_HOST" "pvesh create /pools --poolid '$pool' --comment '$comment'"
+        fi
+    done
+
+    # Grant @infosl group PVEVMAdmin on /pool/infosl (if group exists)
+    if ssh_run "$PVE_API_HOST" "pvesh get /access/groups/infosl >/dev/null 2>&1"; then
+        log "INFO" "  Ensuring ACL: @infosl -> PVEVMAdmin on /pool/infosl"
+        ssh_run "$PVE_API_HOST" "pvesh set /access/acl --path /pool/infosl --groups infosl --roles PVEVMAdmin"
+    fi
+
+    # Configure tag color map (non-destructive: sets color-map & preserves allowed-tags)
+    local color_map="from-ganeti:0066CC:FFFFFF;g-infosl:D9534F:FFFFFF;u-dpavlin:2E7D32:FFFFFF;os-linux:455A64:FFFFFF;os-windows:0078D7:FFFFFF;arch-i386:EF6C00:FFFFFF;path-a-grub:8E24AA:FFFFFF;ha-critical:C62828:FFFFFF;admin-down:757575:FFFFFF"
+    log "INFO" "  Configuring PVE cluster tag-style color-map..."
+    ssh_run "$PVE_API_HOST" "pvesh set /cluster/options --tag-style 'color-map=${color_map},ordering=config,shape=rounded'"
+
+    log "INFO" "Verification: PVE pools now configured:"
+    ssh_run "$PVE_API_HOST" "pvesh get /pools --output-format json-pretty"
+}
+
+if [[ "$INIT_PVE" == true ]]; then
+    init_pve_cluster
+    [[ -n "$INSTANCE_INPUT" ]] || exit 0
+fi
+
+[[ -n "$INSTANCE_INPUT" ]] || usage
+[[ -n "$PHASE" ]] || die "Specify --dry-run or --phase <pass1|testboot|testboot-clean|cutover|rollback>"
+
+# ==============================================================================
+# Discovery, Backup Capture, and Automatic Placement
+# ==============================================================================
+resolve_and_plan() {
+    log "INFO" "Resolving Ganeti instance '${INSTANCE_INPUT}' on master root@${GANETI_MASTER}..."
+
+    local tmp_info
+    tmp_info="$(ssh_run "$GANETI_MASTER" "gnt-instance info --static '$INSTANCE_INPUT'" || true)"
+    [[ -n "$tmp_info" ]] || die "Instance '$INSTANCE_INPUT' not found on Ganeti master '$GANETI_MASTER'."
+
+    INSTANCE_FQDN="$(printf '%s\n' "$tmp_info" | awk -F'Instance name: ' '/^- Instance name:/ {print $2; exit}' | awk '{print $1}')"
+    SHORT_NAME="${INSTANCE_FQDN%%.*}"
+    WORK_DIR="${SCRIPT_DIR}/remote/migrations/${SHORT_NAME}"
+    mkdir -p "$WORK_DIR"
+
+    printf '%s\n' "$tmp_info" > "${WORK_DIR}/gnt-instance-info.txt"
+    ssh_run "$GANETI_MASTER" "gnt-instance list-tags '$INSTANCE_FQDN'" > "${WORK_DIR}/gnt-instance-tags.txt"
+    ssh_run "$GANETI_MASTER" "gnt-instance list --no-headers --separator='|' -o name,status,pnode,snodes,os,oper_vcpus,oper_ram,disk_template,disk.count,disk.sizes,nic.count,nic.macs,nic.links,nic.modes,hv/kernel_path,hv/initrd_path,hv/root_path,hv/cpu_type,tags '$INSTANCE_FQDN'" > "${WORK_DIR}/gnt-instance-row.txt"
+
+    # Fetch live Proxmox cluster resources & replication state for automatic placement
+    log "INFO" "Querying live Proxmox cluster state via root@${PVE_API_HOST}..."
+    ssh_run "$PVE_API_HOST" "pvesh get /cluster/resources --output-format json-pretty" > "${WORK_DIR}/pve-resources.json"
+    ssh_run "$PVE_API_HOST" "pvesh get /cluster/replication --output-format json-pretty 2>/dev/null || echo '[]'" > "${WORK_DIR}/pve-replication.json"
+
+    # Parse Ganeti metadata using Python into shell-safe key=value pairs
+    local parsed
+    parsed="$(python3 - "${WORK_DIR}/gnt-instance-info.txt" "${WORK_DIR}/gnt-instance-tags.txt" "${WORK_DIR}/gnt-instance-row.txt" <<'PY'
+import re, sys, shlex
+
+info_path, tags_path, row_path = sys.argv[1:4]
+with open(info_path) as f:
+    txt = f.read()
+with open(tags_path) as f:
+    tags = [l.strip() for l in f if l.strip()]
+with open(row_path) as f:
+    row = f.read().strip().split("|")
+
+# row: 0=name,1=status,2=pnode,3=snodes,4=os,5=oper_vcpus,6=oper_ram,7=tmpl,8=dcount,9=dsizes,10=ncount,11=macs,12=links,13=modes,14=kpath,15=ipath,16=rpath,17=cputype,18=tags
+status = row[1]
+pnode = row[2]
+snodes = row[3]
+os_name = row[4]
+disk_sizes = [int(x) for x in row[9].split(",") if x.isdigit()]
+nic_macs = [x.upper() for x in row[11].split(",") if x]
+nic_links = [x for x in row[12].split(",") if x]
+kpath = row[14]
+ipath = row[15]
+rpath = row[16]
+gnt_cpu = row[17]
+
+def rx(pattern, default=""):
+    m = re.search(pattern, txt, re.M)
+    return m.group(1).strip() if m else default
+
+uuid = rx(r"^\s+UUID:\s+(\S+)")
+serial = rx(r"^\s+Serial number:\s+(\S+)")
+ctime = rx(r"^\s+Creation time:\s+(.+)")
+mtime = rx(r"^\s+Modification time:\s+(.+)")
+vcpus = rx(r"^\s+vcpus:\s+(?:default \()?(\d+)", "1")
+maxmem = rx(r"^\s+maxmem:\s+(?:default \()?(\d+)", "1024")
+minmem = rx(r"^\s+minmem:\s+(?:default \()?(\d+)", maxmem)
+img_id = rx(r"^\s+img_id:\s+(\S+)")
+os_family = "windows" if ("windows" in img_id.lower() or "windows" in txt.lower() and "OSFAMILY" in txt) else "linux"
+
+# Extract data LVs (ignore _meta)
+lvs = [m.group(1) for m in re.finditer(r"^\s+logical_id:\s+(\S+)", txt, re.M) if not m.group(1).endswith("_meta")]
+
+# Map ostype
+ostype = "l26"
+localtime = "0"
+if os_family == "windows":
+    localtime = "1"
+    if "2k3" in img_id.lower() or "2003" in img_id.lower():
+        ostype = "wxp"
+    elif "2012" in img_id.lower():
+        ostype = "win8"
+    else:
+        ostype = "win10"
+
+# Pool classification
+if status != "running":
+    pool = "archive"
+elif "ganetimgr:group:infosl" in tags:
+    pool = "infosl"
+elif "ganetimgr:user:dpavlin" in tags:
+    pool = "library"
+else:
+    pool = "research"
+
+# Map tags to PVE syntax [a-z0-9-_+.]
+pve_tags = ["from-ganeti"]
+for t in tags:
+    if t.startswith("ganetimgr:group:"):
+        pve_tags.append("g-" + re.sub(r"[^a-z0-9._+-]", "-", t.split(":", 2)[2].lower()))
+    elif t.startswith("ganetimgr:user:"):
+        pve_tags.append("u-" + re.sub(r"[^a-z0-9._+-]", "-", t.split(":", 2)[2].lower()))
+pve_tags.append("os-" + os_family)
+if status != "running":
+    pve_tags.append("admin-down")
+if row[0] in ("dns01.net.ffzg.hr", "deenes.ffzg.hr", "aai.net.ffzg.hr", "dot1x.net.ffzg.hr", "black.ffzg.hr", "xle.ffzg.hr", "mx01.ffzg.hr"):
+    pve_tags.append("ha-critical")
+
+# Map bridges -> VLAN tags (br0002 -> tag=1, brNNNN -> tag=int(NNNN))
+nic_specs = []
+for idx, (mac, br) in enumerate(zip(nic_macs, nic_links)):
+    if br == "br0002":
+        vlan = 1
+    else:
+        m = re.match(r"^br0*(\d+)$", br)
+        if not m:
+            raise SystemExit("Unsupported Ganeti bridge name: {}".format(br))
+        vlan = int(m.group(1))
+    nic_specs.append("{}|{}|{}".format(idx, mac, vlan))
+
+kv = {
+    "GNT_STATUS": status,
+    "GNT_PNODE": pnode,
+    "GNT_PNODE_SHORT": pnode.split(".")[0],
+    "GNT_SNODE": snodes,
+    "GNT_OS": os_name,
+    "GNT_OS_FAMILY": os_family,
+    "GNT_IMG_ID": img_id,
+    "GNT_UUID": uuid,
+    "GNT_SERIAL": serial,
+    "GNT_CTIME": ctime,
+    "GNT_MTIME": mtime,
+    "GNT_VCPUS": vcpus,
+    "GNT_MAXMEM": maxmem,
+    "GNT_MINMEM": minmem,
+    "GNT_DISK_COUNT": str(len(disk_sizes)),
+    "GNT_DISK_SIZES_CSV": ",".join(str(x) for x in disk_sizes),
+    "GNT_DISK_TOTAL_MB": str(sum(disk_sizes)),
+    "GNT_LVS_CSV": ",".join(lvs),
+    "GNT_NIC_COUNT": str(len(nic_specs)),
+    "GNT_NIC_SPECS_CSV": ",".join(nic_specs),
+    "GNT_KERNEL_PATH": kpath,
+    "GNT_INITRD_PATH": ipath,
+    "GNT_ROOT_PATH": rpath,
+    "GNT_CPU_TYPE": gnt_cpu,
+    "GNT_TAGS_CSV": ",".join(tags),
+    "PVE_OSTYPE": ostype,
+    "PVE_LOCALTIME": localtime,
+    "PVE_AUTO_POOL": pool,
+    "PVE_BASE_TAGS": ";".join(dict.fromkeys(pve_tags)),
+}
+for k, v in kv.items():
+    print("{}={}".format(k, shlex.quote(v)))
+PY
+)"
+    eval "$parsed"
+
+    # Optional read-only LVM snapshot guest inspection on disk0 (Linux VMs only)
+    INSPECT_PART_STATUS="unknown"
+    INSPECT_NEWEST_KERNEL="unknown"
+    INSPECT_HAS_GRUB_I386="unknown"
+    INSPECT_HAS_INSMOD_MSDOS="unknown"
+    INSPECT_OS_PRETTY="unknown"
+    INSPECT_FS_USED="unknown"
+    INSPECT_FS_PCT="unknown"
+    NEED_PATH_A="false"
+    PATH_A_ACTION="none"
+
+    if [[ "$GNT_OS_FAMILY" == "linux" && "$SKIP_INSPECT" == false && -f "$LV_INSPECT_SH" ]]; then
+        local first_lv="${GNT_LVS_CSV%%,*}"
+        if [[ -n "$first_lv" ]]; then
+            log "INFO" "Running read-only LVM snapshot inspection on ${GNT_PNODE_SHORT}:/dev/${first_lv}..."
+            local dbg_f=""
+            [[ "$DEBUG" == true ]] && dbg_f="--debug"
+            if cat "$LV_INSPECT_SH" | "$KSSH" "${SSH_OPTS[@]}" "root@${GNT_PNODE_SHORT}" "sh -s -- --dry-run --snap-size ${SNAP_SIZE} ${dbg_f} /dev/${first_lv}" > "${WORK_DIR}/lvm-inspect-disk0.txt" 2> "${WORK_DIR}/lvm-inspect-disk0.err"; then
+                while IFS='=' read -r k v; do
+                    case "$k" in
+                        INSPECT_PART_STATUS|INSPECT_NEWEST_KERNEL|INSPECT_HAS_GRUB_I386|INSPECT_HAS_INSMOD_MSDOS|INSPECT_OS_PRETTY|INSPECT_FS_USED|INSPECT_FS_PCT)
+                            printf -v "$k" '%s' "$v" ;;
+                    esac
+                done < "${WORK_DIR}/lvm-inspect-disk0.txt"
+                rm -f "${WORK_DIR}/lvm-inspect-disk0.err"
+            else
+                log "WARN" "Snapshot inspection failed (see ${WORK_DIR}/lvm-inspect-disk0.err); continuing with Ganeti metadata."
+            fi
+        fi
+    fi
+
+    # Detect Path A need (host-kernel, unpartitioned, or missing GRUB core.img/part_msdos)
+    if [[ "$GNT_OS_FAMILY" == "linux" ]]; then
+        if [[ "$INSPECT_PART_STATUS" == "unpartitioned" ]] || [[ -n "$GNT_KERNEL_PATH" && "$GNT_ROOT_PATH" == "/dev/vda" ]]; then
+            NEED_PATH_A="true"
+            PATH_A_ACTION="partition-and-grub"
+        elif [[ -n "$GNT_KERNEL_PATH" ]] || [[ "$INSPECT_HAS_GRUB_I386" == "0" ]] || [[ "$INSPECT_HAS_INSMOD_MSDOS" == "0" ]]; then
+            NEED_PATH_A="true"
+            PATH_A_ACTION="grub-only"
+        fi
+    fi
+
+    # Finalize pool & tags
+    TARGET_POOL="${OVERRIDE_POOL:-$PVE_AUTO_POOL}"
+    PVE_TAGS="$PVE_BASE_TAGS"
+    if [[ "$INSPECT_NEWEST_KERNEL" == *"-686"* ]]; then
+        PVE_TAGS="${PVE_TAGS};arch-i386"
+    fi
+    if [[ "$NEED_PATH_A" == "true" ]]; then
+        PVE_TAGS="${PVE_TAGS};path-a-grub"
+    fi
+
+    # Check if VM already exists in saved plan or on PVE (for testboot/cutover/rollback reuse!)
+    local existing_vmid="" existing_node=""
+    read -r existing_vmid existing_node < <(python3 - "${WORK_DIR}/pve-resources.json" "$INSTANCE_FQDN" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    res = json.load(f)
+for r in res:
+    if r.get("type") == "qemu" and r.get("name") == sys.argv[2]:
+        print(r["vmid"], r["node"])
+        break
+PY
+) || true
+
+    # Automatic placement via pve-place.py
+    local stopped_flag=""
+    [[ "$GNT_STATUS" != "running" ]] && stopped_flag="--stopped"
+    local dbg_py=""
+    [[ "$DEBUG" == true ]] && dbg_py="--debug"
+
+    local place_out
+    place_out="$("$PLACE_PY" \
+        --resources "${WORK_DIR}/pve-resources.json" \
+        --replication "${WORK_DIR}/pve-replication.json" \
+        --storage "$STORAGE" \
+        --vm "$INSTANCE_FQDN" \
+        --vcpus "$GNT_VCPUS" \
+        --ram-mb "$GNT_MAXMEM" \
+        --disk-mb "$GNT_DISK_TOTAL_MB" \
+        --pool "$TARGET_POOL" \
+        $stopped_flag $dbg_py)"
+
+    local PLACE_VMID="" PLACE_PRIMARY="" PLACE_REPLICA=""
+    PLACE_SCORES=""
+    eval "$place_out"
+
+    if [[ -n "$existing_vmid" && "$PHASE" != "dry-run" && "$PHASE" != "pass1" ]]; then
+        TARGET_VMID="${OVERRIDE_VMID:-$existing_vmid}"
+        TARGET_NODE="${OVERRIDE_NODE:-$existing_node}"
+    else
+        TARGET_VMID="${OVERRIDE_VMID:-${existing_vmid:-$PLACE_VMID}}"
+        TARGET_NODE="${OVERRIDE_NODE:-${existing_node:-$PLACE_PRIMARY}}"
+    fi
+
+    if [[ "$OVERRIDE_REPLICA" == "none" ]]; then
+        REPLICA_NODE=""
+    else
+        REPLICA_NODE="${OVERRIDE_REPLICA:-$PLACE_REPLICA}"
+        [[ "$REPLICA_NODE" == "$TARGET_NODE" ]] && REPLICA_NODE=""
+    fi
+
+    TARGET_CPU="${OVERRIDE_CPU:-kvm64}"
+    TARGET_ONBOOT=0
+    [[ "$GNT_STATUS" == "running" ]] && TARGET_ONBOOT=1
+    TARGET_BALLOON=0
+    if [[ "$GNT_MINMEM" -lt "$GNT_MAXMEM" ]]; then
+        TARGET_BALLOON="$GNT_MINMEM"
+    fi
+
+    # Save resolved plan locally
+    cat > "${WORK_DIR}/plan.env" <<EOF
+INSTANCE_FQDN='$INSTANCE_FQDN'
+SHORT_NAME='$SHORT_NAME'
+GNT_STATUS='$GNT_STATUS'
+GNT_PNODE='$GNT_PNODE'
+GNT_PNODE_SHORT='$GNT_PNODE_SHORT'
+GNT_SNODE='$GNT_SNODE'
+GNT_UUID='$GNT_UUID'
+GNT_OS='$GNT_OS'
+GNT_OS_FAMILY='$GNT_OS_FAMILY'
+GNT_VCPUS='$GNT_VCPUS'
+GNT_MAXMEM='$GNT_MAXMEM'
+GNT_MINMEM='$GNT_MINMEM'
+GNT_DISK_COUNT='$GNT_DISK_COUNT'
+GNT_DISK_SIZES_CSV='$GNT_DISK_SIZES_CSV'
+GNT_DISK_TOTAL_MB='$GNT_DISK_TOTAL_MB'
+GNT_LVS_CSV='$GNT_LVS_CSV'
+GNT_NIC_COUNT='$GNT_NIC_COUNT'
+GNT_NIC_SPECS_CSV='$GNT_NIC_SPECS_CSV'
+TARGET_VMID='$TARGET_VMID'
+TARGET_NODE='$TARGET_NODE'
+REPLICA_NODE='$REPLICA_NODE'
+TARGET_POOL='$TARGET_POOL'
+TARGET_CPU='$TARGET_CPU'
+TARGET_ONBOOT='$TARGET_ONBOOT'
+TARGET_BALLOON='$TARGET_BALLOON'
+PVE_OSTYPE='$PVE_OSTYPE'
+PVE_LOCALTIME='$PVE_LOCALTIME'
+PVE_TAGS='$PVE_TAGS'
+NEED_PATH_A='$NEED_PATH_A'
+PATH_A_ACTION='$PATH_A_ACTION'
+PLACE_SCORES='$PLACE_SCORES'
+EOF
+}
+
+build_description() {
+    cat <<EOF
+Migrated from Ganeti cluster \`cluster.gnt.ffzg.hr\`
+- **Original FQDN:** \`${INSTANCE_FQDN}\`
+- **Ganeti UUID:** \`${GNT_UUID}\` (serial \`${GNT_SERIAL}\`)
+- **Created / Modified:** \`${GNT_CTIME}\` / \`${GNT_MTIME}\`
+- **Original Nodes:** primary \`${GNT_PNODE}\`, secondary \`${GNT_SNODE}\`
+- **Original OS:** \`${GNT_OS}\`${GNT_IMG_ID:+ (img_id: \`${GNT_IMG_ID}\`)}${INSPECT_OS_PRETTY:+ | guest: \`${INSPECT_OS_PRETTY}\`}
+- **Original Disks (MiB):** \`${GNT_DISK_SIZES_CSV}\` (\`${GNT_LVS_CSV}\`)
+- **Original Ganeti Tags:** \`${GNT_TAGS_CSV:-none}\`
+- **Original Hypervisor:** kernel=\`${GNT_KERNEL_PATH:-vm-internal}\` root=\`${GNT_ROOT_PATH}\` cpu=\`${GNT_CPU_TYPE:-default}\`
+- **Path A Conversion:** \`${PATH_A_ACTION}\`
+- **Migration Timestamp:** \`$(date '+%Y-%m-%dT%H:%M:%S%z')\`
+EOF
+}
+
+print_plan_summary() {
+    echo "=============================================================================="
+    echo " GANETI -> PROXMOX MIGRATION PLAN (${PHASE})"
+    echo "=============================================================================="
+    echo " Source Instance:   ${INSTANCE_FQDN} (${GNT_STATUS})"
+    echo " Ganeti Nodes:      primary=${GNT_PNODE} | secondary=${GNT_SNODE}"
+    echo " Target PVE VM:     VMID=${TARGET_VMID} on ${TARGET_NODE} (pvesr replica: ${REPLICA_NODE:-none})"
+    echo " Placement Scores:  ${PLACE_SCORES}"
+    echo " Pool & Tags:       pool=${TARGET_POOL} | tags=${PVE_TAGS}"
+    echo " Compute:           vcpus=${GNT_VCPUS} | memory=${GNT_MAXMEM} MiB (balloon=${TARGET_BALLOON} MiB) | cpu=${TARGET_CPU}"
+    echo " OS & Boot:         ostype=${PVE_OSTYPE} | bios=seabios | localtime=${PVE_LOCALTIME} | onboot=${TARGET_ONBOOT}"
+    echo " Guest Snapshot:    os='${INSPECT_OS_PRETTY}' | kernel='${INSPECT_NEWEST_KERNEL}' | part='${INSPECT_PART_STATUS}' | used=${INSPECT_FS_USED} (${INSPECT_FS_PCT})"
+    echo " Path A Action:     ${PATH_A_ACTION} (NEED_PATH_A=${NEED_PATH_A})"
+    echo " Disks (${GNT_DISK_COUNT}, total ${GNT_DISK_TOTAL_MB} MiB):"
+    IFS=',' read -ra _dsizes <<< "$GNT_DISK_SIZES_CSV"
+    IFS=',' read -ra _lvs <<< "$GNT_LVS_CSV"
+    for i in "${!_dsizes[@]}"; do
+        echo "   virtio${i}: ${STORAGE}:vm-${TARGET_VMID}-disk-${i} (${_dsizes[$i]}M, iothread=1,discard=on) <- /dev/${_lvs[$i]}"
+    done
+    echo " NICs (${GNT_NIC_COUNT}, firewall=0):"
+    IFS=',' read -ra _nics <<< "$GNT_NIC_SPECS_CSV"
+    for spec in "${_nics[@]}"; do
+        IFS='|' read -r nidx nmac nvlan <<< "$spec"
+        echo "   net${nidx}: virtio=${nmac},bridge=vmbr0,tag=${nvlan},firewall=0"
+    done
+    echo " Local Archive:     ${WORK_DIR}"
+    echo "=============================================================================="
+}
+
+# ==============================================================================
+# Path A: Offline MBR + GRUB conversion on PVE ZVOL (leaves Ganeti LV untouched)
+# ==============================================================================
+run_path_a_on_zvol() {
+    local zvol_name="vm-${TARGET_VMID}-disk-0"
+    local zvol_ds="${STORAGE}/${zvol_name}"
+    local zvol_dev="/dev/zvol/${zvol_ds}"
+
+    log "INFO" "Running Path A (${PATH_A_ACTION}) on ${TARGET_NODE}:${zvol_dev}..."
+    ssh_run "$TARGET_NODE" "zfs destroy '${zvol_ds}@pre-grub' 2>/dev/null || true; zfs snapshot '${zvol_ds}@pre-grub'"
+
+    if [[ "$PATH_A_ACTION" == "partition-and-grub" ]]; then
+        log "INFO" "Injecting 1 MiB MBR partition table on ZVOL ${zvol_ds} using ZFS clone copy..."
+        ssh_run "$TARGET_NODE" "bash -se" <<EOF
+set -euo pipefail
+ZVOL_DS='${zvol_ds}'
+ZVOL_DEV='${zvol_dev}'
+CLONE_DS='${zvol_ds}-migsrc'
+CLONE_DEV="/dev/zvol/\${CLONE_DS}"
+MNT_SRC="/tmp/mig-src-${TARGET_VMID}-\$\$"
+MNT_DST="/tmp/mig-dst-${TARGET_VMID}-\$\$"
+LOOP_DEV=""
+
+cleanup() {
+    set +e
+    umount "\$MNT_DST/run" "\$MNT_DST/sys" "\$MNT_DST/proc" "\$MNT_DST/dev/pts" "\$MNT_DST/dev" 2>/dev/null
+    umount "\$MNT_DST" "\$MNT_SRC" 2>/dev/null
+    rmdir "\$MNT_DST" "\$MNT_SRC" 2>/dev/null
+    [ -n "\$LOOP_DEV" ] && losetup -d "\$LOOP_DEV" 2>/dev/null
+    zfs destroy "\$CLONE_DS" 2>/dev/null
+}
+trap cleanup EXIT
+
+zfs destroy "\$CLONE_DS" 2>/dev/null || true
+zfs clone "\${ZVOL_DS}@pre-grub" "\$CLONE_DS"
+udevadm settle || sleep 2
+
+UUID=\$(blkid -s UUID -o value "\$CLONE_DEV")
+LABEL=\$(blkid -s LABEL -o value "\$CLONE_DEV" || true)
+echo "[path-a] Source ext4 UUID=\$UUID LABEL=\${LABEL:-none}"
+
+# Write MBR partition starting at sector 2048 (1 MiB)
+echo '2048,,L,*' | sfdisk --force "\$ZVOL_DEV"
+LOOP_DEV=\$(losetup -f -P --show "\$ZVOL_DEV")
+for i in 1 2 3 4 5; do [ -b "\${LOOP_DEV}p1" ] && break; sleep 1; done
+[ -b "\${LOOP_DEV}p1" ]
+
+MKFS_ARGS=(-F -U "\$UUID")
+[ -n "\$LABEL" ] && MKFS_ARGS+=(-L "\$LABEL")
+mkfs.ext4 "\${MKFS_ARGS[@]}" "\${LOOP_DEV}p1"
+
+mkdir -p "\$MNT_SRC" "\$MNT_DST"
+mount -o ro "\$CLONE_DEV" "\$MNT_SRC"
+mount "\${LOOP_DEV}p1" "\$MNT_DST"
+rsync -aHAX --numeric-ids "\$MNT_SRC/" "\$MNT_DST/"
+umount "\$MNT_SRC"
+
+# Fix /dev/vda -> /dev/vda1 in fstab
+sed -i -E 's|^/dev/vda([[:space:]]+)|/dev/vda1\1|' "\$MNT_DST/etc/fstab"
+
+mount --bind /dev "\$MNT_DST/dev"
+mount --bind /dev/pts "\$MNT_DST/dev/pts"
+mount --bind /proc "\$MNT_DST/proc"
+mount --bind /sys "\$MNT_DST/sys"
+[ -d "\$MNT_DST/run" ] && mount --bind /run "\$MNT_DST/run"
+
+chroot "\$MNT_DST" /usr/sbin/grub-install --target=i386-pc "\$LOOP_DEV"
+rm -f "\$MNT_DST/boot/grub/device.map"
+chroot "\$MNT_DST" /usr/bin/env GRUB_DISABLE_OS_PROBER=true /usr/sbin/update-grub
+
+test -f "\$MNT_DST/boot/grub/i386-pc/core.img"
+grep -q 'insmod part_msdos' "\$MNT_DST/boot/grub/grub.cfg"
+grep -q 'vmlinuz-' "\$MNT_DST/boot/grub/grub.cfg"
+sync
+echo "[path-a] Partition + GRUB install VERIFIED on \$ZVOL_DEV"
+EOF
+    else
+        log "INFO" "Installing GRUB into MBR via chroot on partitioned ZVOL ${zvol_dev}..."
+        ssh_run "$TARGET_NODE" "bash -se" <<EOF
+set -euo pipefail
+ZVOL_DEV='${zvol_dev}'
+MNT="/tmp/mig-grub-${TARGET_VMID}-\$\$"
+LOOP_DEV=""
+
+cleanup() {
+    set +e
+    umount "\$MNT/run" "\$MNT/sys" "\$MNT/proc" "\$MNT/dev/pts" "\$MNT/dev" 2>/dev/null
+    umount "\$MNT" 2>/dev/null
+    rmdir "\$MNT" 2>/dev/null
+    [ -n "\$LOOP_DEV" ] && losetup -d "\$LOOP_DEV" 2>/dev/null
+}
+trap cleanup EXIT
+
+LOOP_DEV=\$(losetup -f -P --show "\$ZVOL_DEV")
+for i in 1 2 3 4 5; do [ -b "\${LOOP_DEV}p1" ] && break; sleep 1; done
+[ -b "\${LOOP_DEV}p1" ]
+
+mkdir -p "\$MNT"
+mount "\${LOOP_DEV}p1" "\$MNT"
+mount --bind /dev "\$MNT/dev"
+mount --bind /dev/pts "\$MNT/dev/pts"
+mount --bind /proc "\$MNT/proc"
+mount --bind /sys "\$MNT/sys"
+[ -d "\$MNT/run" ] && mount --bind /run "\$MNT/run"
+
+chroot "\$MNT" /usr/sbin/grub-install --target=i386-pc "\$LOOP_DEV"
+rm -f "\$MNT/boot/grub/device.map"
+chroot "\$MNT" /usr/bin/env GRUB_DISABLE_OS_PROBER=true /usr/sbin/update-grub
+
+test -f "\$MNT/boot/grub/i386-pc/core.img"
+grep -q 'insmod part_msdos' "\$MNT/boot/grub/grub.cfg"
+grep -q 'vmlinuz-' "\$MNT/boot/grub/grub.cfg"
+sync
+echo "[path-a] GRUB chroot install VERIFIED on \$ZVOL_DEV"
+EOF
+    fi
+}
+
+# ==============================================================================
+# Phase: pass1 (Live LVM snapshot -> sparse PVE ZVOL, zero VM downtime)
+# ==============================================================================
+phase_pass1() {
+    log "INFO" "=== PHASE PASS1: ${INSTANCE_FQDN} -> VMID ${TARGET_VMID} on ${TARGET_NODE} (ZERO DOWNTIME) ==="
+
+    # Check if VMID already exists on target node
+    if ssh_run "$TARGET_NODE" "qm status ${TARGET_VMID} >/dev/null 2>&1"; then
+        if [[ "$FORCE" != true ]]; then
+            die "VMID ${TARGET_VMID} already exists on ${TARGET_NODE}. Use --force to reuse/overwrite or run --phase cutover."
+        fi
+        log "WARN" "VMID ${TARGET_VMID} already exists (--force set); ensuring it is stopped..."
+        ssh_run "$TARGET_NODE" "qm stop ${TARGET_VMID} 2>/dev/null || true"
+    else
+        log "INFO" "Creating VM shell ${TARGET_VMID} (${INSTANCE_FQDN}) on ${TARGET_NODE} with NICs link_down=1..."
+        local qm_args=(
+            qm create "$TARGET_VMID"
+            --name "$INSTANCE_FQDN"
+            --pool "$TARGET_POOL"
+            --ostype "$PVE_OSTYPE"
+            --bios seabios
+            --cpu "$TARGET_CPU"
+            --sockets 1
+            --cores "$GNT_VCPUS"
+            --memory "$GNT_MAXMEM"
+            --balloon "$TARGET_BALLOON"
+            --serial0 socket
+            --vga std
+            --onboot 0
+            --localtime "$PVE_LOCALTIME"
+            --tags "$PVE_TAGS"
+        )
+
+        IFS=',' read -ra _nics <<< "$GNT_NIC_SPECS_CSV"
+        for spec in "${_nics[@]}"; do
+            IFS='|' read -r nidx nmac nvlan <<< "$spec"
+            qm_args+=( "--net${nidx}" "virtio=${nmac},bridge=vmbr0,tag=${nvlan},firewall=0,link_down=1" )
+        done
+
+        debug "Exec on ${TARGET_NODE}: ${qm_args[*]}"
+        ssh_run "$TARGET_NODE" "$(printf '%q ' "${qm_args[@]}")"
+
+        # Set Markdown description safely via stdin -> temp file
+        build_description | ssh_run "$TARGET_NODE" "desc=\$(cat); qm set ${TARGET_VMID} --description \"\$desc\""
+    fi
+
+    # Allocate ZVOLs & stream each disk from a temporary read-only LVM snapshot
+    IFS=',' read -ra _dsizes <<< "$GNT_DISK_SIZES_CSV"
+    IFS=',' read -ra _lvs <<< "$GNT_LVS_CSV"
+    local dbg_bs=""
+    [[ "$DEBUG" == true ]] && dbg_bs="--debug"
+
+    for i in "${!_dsizes[@]}"; do
+        local size_mb="${_dsizes[$i]}"
+        local lv_rel="${_lvs[$i]}"
+        local vg_name="${lv_rel%%/*}"
+        local src_lv="/dev/${lv_rel}"
+        local snap_name="mig_${SHORT_NAME}_d${i}"
+        local snap_dev="/dev/${vg_name}/${snap_name}"
+        local zvol_name="vm-${TARGET_VMID}-disk-${i}"
+        local zvol_ds="${STORAGE}/${zvol_name}"
+        local zvol_dev="/dev/zvol/${zvol_ds}"
+
+        log "INFO" "Disk ${i}: allocating ${STORAGE}:${zvol_name} (${size_mb}M) on ${TARGET_NODE}..."
+        if ssh_run "$TARGET_NODE" "zfs list -H '${zvol_ds}' >/dev/null 2>&1"; then
+            log "WARN" "ZVOL ${zvol_ds} already exists; recreating cleanly (--force)..."
+            ssh_run "$TARGET_NODE" "qm set ${TARGET_VMID} --delete virtio${i} 2>/dev/null || true; zfs destroy -r '${zvol_ds}'"
+        fi
+        ssh_run "$TARGET_NODE" "pvesm alloc '${STORAGE}' '${TARGET_VMID}' '${zvol_name}' '${size_mb}M'"
+        ssh_run "$TARGET_NODE" "qm set '${TARGET_VMID}' --virtio${i} '${STORAGE}:${zvol_name},iothread=1,discard=on'"
+        ssh_run "$TARGET_NODE" "udevadm settle 2>/dev/null || sleep 1; test -b '${zvol_dev}'"
+
+        log "INFO" "Disk ${i}: creating temporary read-only LVM snapshot ${snap_dev} (${SNAP_SIZE}) on ${GNT_PNODE_SHORT}..."
+        ssh_run "$GNT_PNODE_SHORT" "lvremove -f '${snap_dev}' 2>/dev/null || true; lvcreate -s -r -L '${SNAP_SIZE}' -n '${snap_name}' '${src_lv}'"
+
+        log "INFO" "Disk ${i}: streaming sparse blocks ${GNT_PNODE_SHORT}:${snap_dev} -> ${TARGET_NODE}:${zvol_dev}..."
+        # Copy blocksync-zvol.py once to /tmp on both ends, stream, then verify Merkle root
+        local bs_rc=0
+        cat "$BLOCKSYNC_PY" | ssh_run "$GNT_PNODE_SHORT" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
+        cat "$BLOCKSYNC_PY" | ssh_run "$TARGET_NODE" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
+
+        if ! ( "$KSSH" "${SSH_OPTS[@]}" "root@${GNT_PNODE_SHORT}" "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-sparse '${snap_dev}'" \
+             | "$KSSH" "${SSH_OPTS[@]}" "root@${TARGET_NODE}" "python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-sparse '${zvol_dev}'" ); then
+            bs_rc=1
+        fi
+
+        log "INFO" "Disk ${i}: removing temporary LVM snapshot ${snap_dev} on ${GNT_PNODE_SHORT}..."
+        ssh_run "$GNT_PNODE_SHORT" "lvremove -f '${snap_dev}'"
+        [[ "$bs_rc" -eq 0 ]] || die "Pass 1 sparse transfer failed for disk ${i}"
+
+        log "INFO" "Disk ${i}: creating ZFS snapshot ${zvol_ds}@pass1..."
+        ssh_run "$TARGET_NODE" "zfs snapshot '${zvol_ds}@pass1'"
+    done
+
+    ssh_run "$TARGET_NODE" "qm set '${TARGET_VMID}' --boot 'order=virtio0'"
+
+    if [[ "$NEED_PATH_A" == "true" ]]; then
+        run_path_a_on_zvol
+    fi
+
+    ssh_run "$TARGET_NODE" "qm config '${TARGET_VMID}'" > "${WORK_DIR}/qm-config.pass1.txt"
+    log "INFO" "PASS1 COMPLETE for ${INSTANCE_FQDN} (VMID ${TARGET_VMID} on ${TARGET_NODE})."
+    log "INFO" "Next step (zero downtime): $0 ${INSTANCE_FQDN} --phase testboot"
+}
+
+# ==============================================================================
+# Phase: testboot / testboot-clean (Isolated boot verification with link_down=1)
+# ==============================================================================
+phase_testboot() {
+    log "INFO" "=== PHASE TESTBOOT: VMID ${TARGET_VMID} on ${TARGET_NODE} (ISOLATED, link_down=1) ==="
+
+    # HARD SAFETY CHECK: Refuse to start if ANY NIC lacks link_down=1 while Ganeti VM is running
+    local cfg bad_nics
+    cfg="$(ssh_run "$TARGET_NODE" "qm config '${TARGET_VMID}'")"
+    bad_nics="$(printf '%s\n' "$cfg" | grep -E '^net[0-9]+:' | grep -v 'link_down=1' || true)"
+    if [[ -n "$bad_nics" ]]; then
+        die "SAFETY ABORT: NIC(s) without link_down=1 detected during testboot:\n${bad_nics}"
+    fi
+
+    ssh_run "$TARGET_NODE" "qm start '${TARGET_VMID}'"
+    log "INFO" "VMID ${TARGET_VMID} started in isolated mode (all NICs link_down=1)."
+    log "INFO" "Inspect boot console: kssh root@${TARGET_NODE} -t 'qm terminal ${TARGET_VMID}'"
+    log "INFO" "When verified, run:   $0 ${INSTANCE_FQDN} --phase testboot-clean"
+}
+
+phase_testboot_clean() {
+    log "INFO" "=== PHASE TESTBOOT-CLEAN: stopping VMID ${TARGET_VMID} and rolling back to @pass1 ==="
+    ssh_run "$TARGET_NODE" "qm stop '${TARGET_VMID}' 2>/dev/null || true"
+
+    IFS=',' read -ra _dsizes <<< "$GNT_DISK_SIZES_CSV"
+    for i in "${!_dsizes[@]}"; do
+        local zvol_ds="${STORAGE}/vm-${TARGET_VMID}-disk-${i}"
+        log "INFO" "Rolling back ${zvol_ds} -> @pass1..."
+        ssh_run "$TARGET_NODE" "zfs rollback -r '${zvol_ds}@pass1'"
+    done
+    log "INFO" "Rollback to @pass1 complete. Ready for: $0 ${INSTANCE_FQDN} --phase cutover"
+}
+
+# ==============================================================================
+# Phase: cutover (Shutdown Ganeti VM -> delta sync -> verify -> start PVE + pvesr)
+# ==============================================================================
+phase_cutover() {
+    log "INFO" "=== PHASE CUTOVER: ${INSTANCE_FQDN} -> VMID ${TARGET_VMID} on ${TARGET_NODE} ==="
+
+    # Ensure PVE VM is stopped and ZVOLs are rolled back to clean @pass1 before delta sync
+    ssh_run "$TARGET_NODE" "qm stop '${TARGET_VMID}' 2>/dev/null || true"
+    IFS=',' read -ra _dsizes <<< "$GNT_DISK_SIZES_CSV"
+    IFS=',' read -ra _lvs <<< "$GNT_LVS_CSV"
+    for i in "${!_dsizes[@]}"; do
+        local zvol_ds="${STORAGE}/vm-${TARGET_VMID}-disk-${i}"
+        ssh_run "$TARGET_NODE" "zfs list -t snapshot '${zvol_ds}@pass1' >/dev/null 2>&1" \
+            || die "Missing ${zvol_ds}@pass1 — run --phase pass1 first."
+        ssh_run "$TARGET_NODE" "zfs rollback -r '${zvol_ds}@pass1'"
+    done
+
+    # Deploy blocksync-zvol.py to both ends before shutdown to minimize downtime
+    cat "$BLOCKSYNC_PY" | ssh_run "$GNT_PNODE_SHORT" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
+    cat "$BLOCKSYNC_PY" | ssh_run "$TARGET_NODE" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
+
+    # Pre-compute target @pass1 block hash manifests BEFORE stopping Ganeti VM (ZERO downtime!)
+    local dbg_bs=""
+    [[ "$DEBUG" == true ]] && dbg_bs="--debug"
+    for i in "${!_dsizes[@]}"; do
+        local zvol_dev="/dev/zvol/${STORAGE}/vm-${TARGET_VMID}-disk-${i}"
+        local man_local="${WORK_DIR}/disk${i}.pass1.hashes"
+        log "INFO" "Pre-hashing PVE ZVOL disk ${i} (VM still running on Ganeti)..."
+        "$KSSH" "${SSH_OPTS[@]}" "root@${TARGET_NODE}" "python3 /tmp/blocksync-zvol.py ${dbg_bs} hash-blocks '${zvol_dev}'" > "$man_local"
+        # Ship tiny hash manifest to both Ganeti primary and PVE target
+        cat "$man_local" | ssh_run "$GNT_PNODE_SHORT" "cat > /tmp/mig-${TARGET_VMID}-d${i}.hashes"
+        cat "$man_local" | ssh_run "$TARGET_NODE" "cat > /tmp/mig-${TARGET_VMID}-d${i}.hashes"
+    done
+
+    # START DOWNTIME WINDOW
+    local t_down_start t_down_end downtime_s
+    t_down_start="$(date +%s)"
+
+    if [[ "$GNT_STATUS" == "running" ]]; then
+        log "INFO" "Shutting down Ganeti instance ${INSTANCE_FQDN} cleanly (timeout 120s)..."
+        ssh_run "$GANETI_MASTER" "gnt-instance shutdown --timeout=120 '${INSTANCE_FQDN}'"
+        local cur_state
+        cur_state="$(ssh_run "$GANETI_MASTER" "gnt-instance list --no-headers -o status '${INSTANCE_FQDN}'" | tr -d ' \r\n')"
+        [[ "$cur_state" == "ADMIN_down" ]] || die "Ganeti instance did not reach ADMIN_down (status=$cur_state); aborting cutover!"
+    else
+        log "INFO" "Ganeti instance ${INSTANCE_FQDN} is already ${GNT_STATUS}."
+    fi
+
+    # Pass 2 delta sync + Merkle SHA-256 verification for every disk
+    for i in "${!_dsizes[@]}"; do
+        local src_lv="/dev/${_lvs[$i]}"
+        local zvol_ds="${STORAGE}/vm-${TARGET_VMID}-disk-${i}"
+        local zvol_dev="/dev/zvol/${zvol_ds}"
+        local man_remote="/tmp/mig-${TARGET_VMID}-d${i}.hashes"
+
+        log "INFO" "Disk ${i}: running 4 MiB SHA-256 delta sync ${GNT_PNODE_SHORT}:${src_lv} -> ${TARGET_NODE}:${zvol_dev}..."
+        "$KSSH" "${SSH_OPTS[@]}" "root@${GNT_PNODE_SHORT}" "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-delta '${src_lv}' '${man_remote}'" \
+          | "$KSSH" "${SSH_OPTS[@]}" "root@${TARGET_NODE}" "python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-delta '${zvol_dev}' '${man_remote}'"
+
+        ssh_run "$GNT_PNODE_SHORT" "rm -f '${man_remote}'"
+        ssh_run "$TARGET_NODE" "rm -f '${man_remote}'"
+    done
+
+    # Apply Path A on freshly synced ZVOL if required
+    if [[ "$NEED_PATH_A" == "true" ]]; then
+        run_path_a_on_zvol
+    fi
+
+    # Snapshot cutover state on PVE
+    for i in "${!_dsizes[@]}"; do
+        local zvol_ds="${STORAGE}/vm-${TARGET_VMID}-disk-${i}"
+        ssh_run "$TARGET_NODE" "zfs destroy '${zvol_ds}@cutover' 2>/dev/null || true; zfs snapshot '${zvol_ds}@cutover'"
+    done
+
+    # Enable NICs (link_down=0) and set final onboot
+    local net_set_args=( qm set "$TARGET_VMID" --onboot "$TARGET_ONBOOT" )
+    IFS=',' read -ra _nics <<< "$GNT_NIC_SPECS_CSV"
+    for spec in "${_nics[@]}"; do
+        IFS='|' read -r nidx nmac nvlan <<< "$spec"
+        net_set_args+=( "--net${nidx}" "virtio=${nmac},bridge=vmbr0,tag=${nvlan},firewall=0" )
+    done
+    ssh_run "$TARGET_NODE" "$(printf '%q ' "${net_set_args[@]}")"
+
+    if [[ "$GNT_STATUS" == "running" ]]; then
+        log "INFO" "Starting VMID ${TARGET_VMID} (${INSTANCE_FQDN}) on ${TARGET_NODE}..."
+        ssh_run "$TARGET_NODE" "qm start '${TARGET_VMID}'"
+    fi
+
+    t_down_end="$(date +%s)"
+    downtime_s=$(( t_down_end - t_down_start ))
+    log "INFO" "CUTOVER COMPLETE: measured VM downtime = ${downtime_s}s"
+
+    # Configure pvesr ZFS replication
+    if [[ "$SKIP_REPLICATION" == false && -n "$REPLICA_NODE" ]]; then
+        log "INFO" "Configuring pvesr ZFS replication: ${TARGET_VMID}-0 -> ${REPLICA_NODE} (${REPLICATION_SCHEDULE})..."
+        ssh_run "$TARGET_NODE" "pvesr list 2>/dev/null | grep -q '^${TARGET_VMID}-0 ' || pvesr create-local-job '${TARGET_VMID}-0' '${REPLICA_NODE}' --schedule '${REPLICATION_SCHEDULE}'"
+    fi
+
+    # Verification capture
+    ssh_run "$TARGET_NODE" "qm config '${TARGET_VMID}'" > "${WORK_DIR}/qm-config.after.txt"
+    ssh_run "$TARGET_NODE" "qm status '${TARGET_VMID}'" | tee "${WORK_DIR}/qm-status.after.txt"
+    log "INFO" "Rollback remains instantly available via: $0 ${INSTANCE_FQDN} --phase rollback"
+}
+
+# ==============================================================================
+# Phase: rollback (Stop PVE VM + link_down=1, restart untouched Ganeti VM)
+# ==============================================================================
+phase_rollback() {
+    log "WARN" "=== PHASE ROLLBACK: stopping PVE VMID ${TARGET_VMID} on ${TARGET_NODE}, restarting ${INSTANCE_FQDN} on Ganeti ==="
+    ssh_run "$TARGET_NODE" "qm stop '${TARGET_VMID}' 2>/dev/null || true"
+    local net_down_args=( qm set "$TARGET_VMID" --onboot 0 )
+    IFS=',' read -ra _nics <<< "$GNT_NIC_SPECS_CSV"
+    for spec in "${_nics[@]}"; do
+        IFS='|' read -r nidx nmac nvlan <<< "$spec"
+        net_down_args+=( "--net${nidx}" "virtio=${nmac},bridge=vmbr0,tag=${nvlan},firewall=0,link_down=1" )
+    done
+    ssh_run "$TARGET_NODE" "$(printf '%q ' "${net_down_args[@]}")"
+    ssh_run "$GANETI_MASTER" "gnt-instance start '${INSTANCE_FQDN}'"
+    ssh_run "$GANETI_MASTER" "gnt-instance list -o name,status,pnode '${INSTANCE_FQDN}'"
+    log "INFO" "Rollback complete: ${INSTANCE_FQDN} is running on Ganeti again."
+}
+
+# ==============================================================================
+# Main Dispatch
+# ==============================================================================
+resolve_and_plan
+print_plan_summary
+
+case "$PHASE" in
+    dry-run)
+        log "INFO" "DRY-RUN complete. No changes made on Ganeti or Proxmox."
+        ;;
+    pass1)
+        phase_pass1
+        ;;
+    testboot)
+        phase_testboot
+        ;;
+    testboot-clean)
+        phase_testboot_clean
+        ;;
+    cutover)
+        phase_cutover
+        ;;
+    rollback)
+        phase_rollback
+        ;;
+    *)
+        die "Unknown phase: $PHASE (expected dry-run|pass1|testboot|testboot-clean|cutover|rollback)"
+        ;;
+esac
