@@ -26,6 +26,7 @@ PVE_API_HOST="r1u36"
 STORAGE="zfs"
 SNAP_SIZE="2G"
 REPLICATION_SCHEDULE="*/15"
+STREAMS=4
 
 INSTANCE_INPUT=""
 PHASE=""
@@ -86,6 +87,7 @@ Options:
   --pool <pool>         Override auto-selected PVE pool (infosl|library|research|archive)
   --cpu <type>          Override QEMU CPU type (default: kvm64)
   --snap-size <size>    Ganeti LVM COW snapshot size for Pass 1 (default: $SNAP_SIZE)
+  --streams <N>         Parallel SSH streams with strict sequential ZVOL write (default: $STREAMS)
   --skip-inspect        Skip read-only LVM snapshot guest inspection on disk0
   --skip-replication    Skip pvesr ZFS replication setup during cutover
   --force               Allow overwriting existing ZVOLs during pass1
@@ -109,6 +111,7 @@ while [[ $# -gt 0 ]]; do
         --pool)             OVERRIDE_POOL="$2"; shift 2 ;;
         --cpu)              OVERRIDE_CPU="$2"; shift 2 ;;
         --snap-size)        SNAP_SIZE="$2"; shift 2 ;;
+        --streams)          STREAMS="$2"; shift 2 ;;
         --skip-inspect)     SKIP_INSPECT=true; shift ;;
         --skip-replication) SKIP_REPLICATION=true; shift ;;
         --force)            FORCE=true; shift ;;
@@ -702,6 +705,105 @@ stream_direct_ssh() {
 }
 
 # ==============================================================================
+# Multi-Stream Direct 10GbE Pull with 100% Strictly Sequential ZVOL Writes
+# Opens N parallel aes128-gcm SSH streams (breaking OpenSSH single-thread ~120MB/s
+# ceiling) and reassembles blocks 0, 1, 2, ... in strict sequential order on dst_host
+# via recv-sparse-multi so ZFS ZVOL allocation has ZERO out-of-order fragmentation.
+# ==============================================================================
+stream_direct_ssh_sparse() {
+    local src_host="$1"
+    local dst_host="$2"
+    local src_dev="$3"
+    local dst_dev="$4"
+    local size_mb="$5"
+    local dbg_bs="$6"
+
+    local n_streams="$STREAMS"
+    if [[ "$n_streams" -le 1 || "$size_mb" -lt 4096 ]]; then
+        stream_direct_ssh "$src_host" "$dst_host" \
+            "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-sparse '${src_dev}'" \
+            "python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-sparse '${dst_dev}'"
+        return $?
+    fi
+
+    local src_ip dst_ip
+    src_ip="$(ssh_run "$src_host" "ip -4 -o addr show dev br0002 2>/dev/null | awk '{split(\$4,a,\"/\"); print a[1]; exit}'")"
+    dst_ip="$(ssh_run "$dst_host" "ip -4 -o addr show dev vmbr0 2>/dev/null | awk '{split(\$4,a,\"/\"); print a[1]; exit}'")"
+    [[ -n "$src_ip" && -n "$dst_ip" ]] || { log "ERROR" "Could not resolve direct 10GbE IPs"; return 1; }
+
+    local tag="MIG-EPHEMERAL-${TARGET_VMID}-$$"
+    local key_prefix="/tmp/mig-key-${TARGET_VMID}-$$"
+    local fifo_dir="/tmp/mig-fifo-${TARGET_VMID}-$$"
+
+    log "INFO" "Direct 10GbE ${n_streams}x-SSH sequential-write stream: ${src_host} (${src_ip}) -> ${dst_host} (${dst_ip}) [0 bytes via workstation, 0 ZVOL fragmentation]"
+
+    # Generate N ephemeral keys on dst_host and authorize N forced-command stripes on src_host
+    local auth_lines="" k pubkey send_cmd
+    for (( k=0; k<n_streams; k++ )); do
+        pubkey="$(ssh_run "$dst_host" "rm -f '${key_prefix}-s${k}' '${key_prefix}-s${k}.pub'; ssh-keygen -q -t ed25519 -N '' -C '${tag}-s${k}' -f '${key_prefix}-s${k}' && cat '${key_prefix}-s${k}.pub'")"
+        [[ -n "$pubkey" ]] || { log "ERROR" "Keygen failed for stripe ${k}"; return 1; }
+        send_cmd="python3 /tmp/blocksync-zvol.py ${dbg_bs} send-sparse --stripe ${k}/${n_streams} '${src_dev}'"
+        auth_lines+="from=\"${dst_ip}\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command=\"${send_cmd}\" ${pubkey}"$'\n'
+    done
+
+    printf '%s' "$auth_lines" | ssh_run "$src_host" "mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys"
+
+    # Run N parallel SSH pulls into FIFOs + 1 strictly sequential recv-sparse-multi writer on dst_host
+    local rc=0
+    if ! ssh_run "$dst_host" "bash -se" <<EOF
+set -euo pipefail
+FIFO_DIR='${fifo_dir}'
+KEY_PREFIX='${key_prefix}'
+N=${n_streams}
+SRC_IP='${src_ip}'
+DST_DEV='${dst_dev}'
+DBG_BS='${dbg_bs}'
+
+PIDS=()
+cleanup() {
+    for p in "\${PIDS[@]:-}"; do
+        kill "\$p" 2>/dev/null || true
+    done
+    rm -rf "\$FIFO_DIR"
+}
+trap cleanup EXIT
+
+rm -rf "\$FIFO_DIR"
+mkdir -p "\$FIFO_DIR"
+FIFOS=()
+for (( k=0; k<N; k++ )); do
+    mkfifo "\$FIFO_DIR/s\${k}"
+    FIFOS+=("\$FIFO_DIR/s\${k}")
+done
+
+for (( k=0; k<N; k++ )); do
+    ssh -i "\${KEY_PREFIX}-s\${k}" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -c aes128-gcm@openssh.com "root@\${SRC_IP}" > "\$FIFO_DIR/s\${k}" &
+    PIDS+=(\$!)
+done
+
+python3 /tmp/blocksync-zvol.py \$DBG_BS recv-sparse-multi "\$DST_DEV" "\${FIFOS[@]}"
+RC=0
+for p in "\${PIDS[@]}"; do
+    wait "\$p" || RC=1
+done
+exit \$RC
+EOF
+    then
+        rc=1
+    fi
+
+    # Immediately revoke all N ephemeral keys on src_host and delete private keys on dst_host
+    ssh_run "$src_host" "{ grep -vF '${tag}' /root/.ssh/authorized_keys || true; } > /root/.ssh/authorized_keys.tmp && mv /root/.ssh/authorized_keys.tmp /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys" || true
+    ssh_run "$dst_host" "rm -f '${key_prefix}'-s* && rm -rf '${fifo_dir}'" || true
+
+    if [[ "$rc" -ne 0 ]]; then
+        log "ERROR" "Direct 10GbE ${n_streams}x-SSH stream failed (rc=${rc})"
+        return 1
+    fi
+    return 0
+}
+
+# ==============================================================================
 # Phase: pass1 (Live LVM snapshot -> sparse PVE ZVOL, zero VM downtime)
 # ==============================================================================
 phase_pass1() {
@@ -789,9 +891,8 @@ phase_pass1() {
         cat "$BLOCKSYNC_PY" | ssh_run "$GNT_PNODE_SHORT" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
         cat "$BLOCKSYNC_PY" | ssh_run "$TARGET_NODE" "cat > /tmp/blocksync-zvol.py && chmod +x /tmp/blocksync-zvol.py"
 
-        if ! stream_direct_ssh "$GNT_PNODE_SHORT" "$TARGET_NODE" \
-            "python3 /tmp/blocksync-zvol.py ${dbg_bs} send-sparse '${read_dev}'" \
-            "python3 /tmp/blocksync-zvol.py ${dbg_bs} recv-sparse '${zvol_dev}'"; then
+        if ! stream_direct_ssh_sparse "$GNT_PNODE_SHORT" "$TARGET_NODE" \
+            "$read_dev" "$zvol_dev" "$size_mb" "$dbg_bs"; then
             bs_rc=1
         fi
 
