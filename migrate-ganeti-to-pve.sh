@@ -582,19 +582,39 @@ install_grub_on_mnt() {
     local loop_dev="$2"
     local stage_dir="$3"
 
-    # Populate /boot with staged Ganeti host kernel only if guest has no vmlinuz-*
+    # Populate /boot with staged Ganeti host kernel if guest has no vmlinuz-*
+    # or only has an ancient 2.6.* kernel while Ganeti booted a newer host kernel.
+    local need_stage_kernel=0
     if ! ls "$mnt"/boot/vmlinuz-* >/dev/null 2>&1; then
+        need_stage_kernel=1
+    elif [ -d "$stage_dir" ] && ls "$stage_dir"/vmlinuz-* >/dev/null 2>&1; then
+        local guest_newest
+        guest_newest="$(basename "$(ls -1v "$mnt"/boot/vmlinuz-* | tail -n 1)")"
+        case "$guest_newest" in
+            vmlinuz-2.*) need_stage_kernel=1 ;;
+        esac
+    fi
+    if [ "$need_stage_kernel" -eq 1 ]; then
         if [ -d "$stage_dir" ] && ls "$stage_dir"/vmlinuz-* >/dev/null 2>&1; then
-            echo "[path-a] Guest /boot has no kernel; copying staged Ganeti host kernel/initrd..."
+            echo "[path-a] Copying staged Ganeti host kernel/initrd into guest /boot..."
             mkdir -p "$mnt/boot"
             cp -av "$stage_dir"/* "$mnt/boot/"
         else
-            echo "[path-a] FATAL: No vmlinuz-* found in guest /boot and no staged host kernel!" >&2
+            echo "[path-a] FATAL: No bootable vmlinuz-* found in guest /boot and no staged host kernel!" >&2
             return 1
         fi
     fi
 
+    local use_guest_grub=0
     if [ -x "$mnt/usr/sbin/grub-install" ] && [ -x "$mnt/usr/sbin/update-grub" ]; then
+        if chroot "$mnt" /usr/sbin/grub-install --version 2>&1 | grep -qE 'GRUB\) 2\.'; then
+            use_guest_grub=1
+        else
+            echo "[path-a] Guest grub-install is legacy GRUB 0.9x/1.9x; using Proxmox host grub-install.real (2.06) instead..."
+        fi
+    fi
+
+    if [ "$use_guest_grub" -eq 1 ]; then
         echo "[path-a] Using guest chroot grub-install + update-grub..."
         mount --bind /dev "$mnt/dev"
         mount --bind /dev/pts "$mnt/dev/pts"
@@ -694,13 +714,15 @@ UUID=\$(blkid -s UUID -o value "\$CLONE_DEV")
 LABEL=\$(blkid -s LABEL -o value "\$CLONE_DEV" || true)
 echo "[path-a] Source ext4 UUID=\$UUID LABEL=\${LABEL:-none}"
 
-# Write MBR partition starting at sector 2048 (1 MiB)
+# Wipe legacy raw filesystem superblock so GRUB embeds cleanly without blocklists,
+# then write MBR partition starting at sector 2048 (1 MiB)
+wipefs -a "\$ZVOL_DEV" 2>/dev/null || dd if=/dev/zero of="\$ZVOL_DEV" bs=1M count=2 conv=notrunc status=none
 echo '2048,,L,*' | sfdisk --force "\$ZVOL_DEV"
 LOOP_DEV=\$(losetup -f -P --show "\$ZVOL_DEV")
 for i in 1 2 3 4 5; do [ -b "\${LOOP_DEV}p1" ] && break; sleep 1; done
 [ -b "\${LOOP_DEV}p1" ]
 
-MKFS_ARGS=(-F -U "\$UUID")
+MKFS_ARGS=(-F -O '^metadata_csum,^orphan_file,^64bit' -U "\$UUID")
 [ -n "\$LABEL" ] && MKFS_ARGS+=(-L "\$LABEL")
 mkfs.ext4 "\${MKFS_ARGS[@]}" "\${LOOP_DEV}p1"
 
@@ -710,8 +732,11 @@ mount "\${LOOP_DEV}p1" "\$MNT_DST"
 rsync -aHAX --numeric-ids "\$MNT_SRC/" "\$MNT_DST/"
 umount "\$MNT_SRC"
 
-# Fix /dev/vda -> /dev/vda1 in fstab
+# Fix /dev/vda -> /dev/vda1 in fstab, and align LABEL=root if fstab expects it
 sed -i -E 's|^/dev/vda([[:space:]]+)|/dev/vda1\1|' "\$MNT_DST/etc/fstab"
+if [ -z "\$LABEL" ] && grep -qE '^LABEL=root[[:space:]]' "\$MNT_DST/etc/fstab" 2>/dev/null; then
+    tune2fs -L root "\${LOOP_DEV}p1"
+fi
 
 install_grub_on_mnt "\$MNT_DST" "\$LOOP_DEV" "\$STAGE_DIR"
 sync
