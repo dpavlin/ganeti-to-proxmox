@@ -1050,7 +1050,7 @@ phase_testboot() {
         die "SAFETY ABORT: NIC(s) without link_down=1 detected during testboot:\n${bad_nics}"
     fi
 
-    ssh_run "$TARGET_NODE" "qm start '${TARGET_VMID}'"
+    ssh_run "$TARGET_NODE" "qm start '${TARGET_VMID}' --timeout 120"
     log "INFO" "VMID ${TARGET_VMID} started in isolated mode (all NICs link_down=1)."
     log "INFO" "Inspect boot console: kssh root@${TARGET_NODE} -t 'qm terminal ${TARGET_VMID}'"
     log "INFO" "When verified, run:   $0 ${INSTANCE_FQDN} --phase testboot-clean"
@@ -1155,7 +1155,7 @@ phase_cutover() {
 
     if [[ "$GNT_STATUS" == "running" ]]; then
         log "INFO" "Starting VMID ${TARGET_VMID} (${INSTANCE_FQDN}) on ${TARGET_NODE}..."
-        ssh_run "$TARGET_NODE" "qm start '${TARGET_VMID}'"
+        ssh_run "$TARGET_NODE" "qm start '${TARGET_VMID}' --timeout 120"
     fi
 
     t_down_end="$(date +%s)"
