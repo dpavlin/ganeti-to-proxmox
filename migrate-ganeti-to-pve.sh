@@ -547,6 +547,119 @@ run_path_a_on_zvol() {
     log "INFO" "Running Path A (${PATH_A_ACTION}) on ${TARGET_NODE}:${zvol_dev}..."
     ssh_run "$TARGET_NODE" "zfs destroy '${zvol_ds}@pre-grub' 2>/dev/null || true; zfs snapshot '${zvol_ds}@pre-grub'"
 
+    # Pre-stage Ganeti host kernel/initrd onto target PVE node if Ganeti booted
+    # with an external kernel_path (used only if guest /boot lacks vmlinuz-*).
+    local host_boot_stage="/tmp/mig-host-boot-${TARGET_VMID}"
+    ssh_run "$TARGET_NODE" "rm -rf '${host_boot_stage}'"
+    if [[ -n "$GNT_KERNEL_PATH" ]]; then
+        local k_real i_real k_base i_base
+        k_real="$(ssh_run "$GNT_PNODE_SHORT" "readlink -f '${GNT_KERNEL_PATH}' 2>/dev/null || echo '${GNT_KERNEL_PATH}'")"
+        k_base="$(basename "$k_real")"
+        mkdir -p "${WORK_DIR}/host-boot"
+        if [[ ! -s "${WORK_DIR}/host-boot/${k_base}" ]]; then
+            log "DEBUG" "Caching Ganeti host kernel ${GNT_PNODE_SHORT}:${k_real} -> ${WORK_DIR}/host-boot/${k_base}"
+            ssh_run "$GNT_PNODE_SHORT" "cat '${k_real}'" > "${WORK_DIR}/host-boot/${k_base}"
+        fi
+        ssh_run "$TARGET_NODE" "mkdir -p '${host_boot_stage}' && cat > '${host_boot_stage}/${k_base}'" < "${WORK_DIR}/host-boot/${k_base}"
+        if [[ -n "$GNT_INITRD_PATH" ]]; then
+            i_real="$(ssh_run "$GNT_PNODE_SHORT" "readlink -f '${GNT_INITRD_PATH}' 2>/dev/null || echo '${GNT_INITRD_PATH}'")"
+            i_base="$(basename "$i_real")"
+            if [[ ! -s "${WORK_DIR}/host-boot/${i_base}" ]]; then
+                log "DEBUG" "Caching Ganeti host initrd ${GNT_PNODE_SHORT}:${i_real} -> ${WORK_DIR}/host-boot/${i_base}"
+                ssh_run "$GNT_PNODE_SHORT" "cat '${i_real}'" > "${WORK_DIR}/host-boot/${i_base}"
+            fi
+            ssh_run "$TARGET_NODE" "cat > '${host_boot_stage}/${i_base}'" < "${WORK_DIR}/host-boot/${i_base}"
+        fi
+    fi
+
+    # Shared remote helper snippet: installs GRUB via guest chroot if available,
+    # otherwise falls back to Proxmox host grub-install.real (--target=i386-pc)
+    # and generates a clean serial+VGA /boot/grub/grub.cfg.
+    local grub_install_snippet
+    read -r -d '' grub_install_snippet <<'GRUB_EOF' || true
+install_grub_on_mnt() {
+    local mnt="$1"
+    local loop_dev="$2"
+    local stage_dir="$3"
+
+    # Populate /boot with staged Ganeti host kernel only if guest has no vmlinuz-*
+    if ! ls "$mnt"/boot/vmlinuz-* >/dev/null 2>&1; then
+        if [ -d "$stage_dir" ] && ls "$stage_dir"/vmlinuz-* >/dev/null 2>&1; then
+            echo "[path-a] Guest /boot has no kernel; copying staged Ganeti host kernel/initrd..."
+            mkdir -p "$mnt/boot"
+            cp -av "$stage_dir"/* "$mnt/boot/"
+        else
+            echo "[path-a] FATAL: No vmlinuz-* found in guest /boot and no staged host kernel!" >&2
+            return 1
+        fi
+    fi
+
+    if [ -x "$mnt/usr/sbin/grub-install" ] && [ -x "$mnt/usr/sbin/update-grub" ]; then
+        echo "[path-a] Using guest chroot grub-install + update-grub..."
+        mount --bind /dev "$mnt/dev"
+        mount --bind /dev/pts "$mnt/dev/pts"
+        mount --bind /proc "$mnt/proc"
+        mount --bind /sys "$mnt/sys"
+        [ -d "$mnt/run" ] && mount --bind /run "$mnt/run"
+
+        if chroot "$mnt" /usr/sbin/grub-install --help 2>&1 | grep -q -- '--target'; then
+            chroot "$mnt" /usr/sbin/grub-install --target=i386-pc "$loop_dev"
+        else
+            chroot "$mnt" /usr/sbin/grub-install --no-floppy "$loop_dev"
+        fi
+        rm -f "$mnt/boot/grub/device.map"
+        chroot "$mnt" /usr/bin/env GRUB_DISABLE_OS_PROBER=true /usr/sbin/update-grub
+    else
+        echo "[path-a] Guest lacks grub-install; using Proxmox host grub-install.real (i386-pc)..."
+        local grub_bin="/usr/sbin/grub-install.real"
+        [ -x "$grub_bin" ] || grub_bin="/usr/sbin/grub-install"
+        mkdir -p "$mnt/boot/grub"
+        rm -f "$mnt/boot/grub/device.map"
+        if ! "$grub_bin" --target=i386-pc --boot-directory="$mnt/boot" --recheck "$loop_dev"; then
+            echo "[path-a] Retrying host grub-install with --force (small MBR gap)..."
+            "$grub_bin" --target=i386-pc --boot-directory="$mnt/boot" --recheck --force "$loop_dev"
+        fi
+
+        local root_uuid vmlinuz_path vmlinuz_base kver initrd_base=""
+        root_uuid="$(blkid -s UUID -o value "${loop_dev}p1")"
+        vmlinuz_path="$(ls -1v "$mnt"/boot/vmlinuz-* | tail -n 1)"
+        vmlinuz_base="$(basename "$vmlinuz_path")"
+        kver="${vmlinuz_base#vmlinuz-}"
+        if [ -f "$mnt/boot/initrd.img-${kver}" ]; then
+            initrd_base="initrd.img-${kver}"
+        elif ls "$mnt"/boot/initrd.img-* >/dev/null 2>&1; then
+            initrd_base="$(basename "$(ls -1v "$mnt"/boot/initrd.img-* | tail -n 1)")"
+        fi
+
+        echo "[path-a] Generating /boot/grub/grub.cfg (UUID=${root_uuid} kernel=${vmlinuz_base} initrd=${initrd_base:-none})..."
+        {
+            echo "serial --unit=0 --speed=38400 --word=8 --parity=no --stop=1"
+            echo "terminal_input console serial"
+            echo "terminal_output console serial"
+            echo "set default=0"
+            echo "set timeout=3"
+            echo ""
+            echo "menuentry 'Debian GNU/Linux (${kver})' {"
+            echo "    insmod part_msdos"
+            echo "    insmod ext2"
+            echo "    search --no-floppy --fs-uuid --set=root ${root_uuid}"
+            echo "    linux /boot/${vmlinuz_base} root=UUID=${root_uuid} ro console=tty0 console=ttyS0,38400"
+            if [ -n "$initrd_base" ]; then
+                echo "    initrd /boot/${initrd_base}"
+            fi
+            echo "}"
+        } > "$mnt/boot/grub/grub.cfg"
+    fi
+
+    if [ -f "$mnt/boot/grub/i386-pc/core.img" ]; then
+        grep -q 'insmod part_msdos' "$mnt/boot/grub/grub.cfg"
+    else
+        test -f "$mnt/boot/grub/core.img"
+    fi
+    grep -q 'vmlinuz-' "$mnt/boot/grub/grub.cfg"
+}
+GRUB_EOF
+
     if [[ "$PATH_A_ACTION" == "partition-and-grub" ]]; then
         log "INFO" "Injecting 1 MiB MBR partition table on ZVOL ${zvol_ds} using ZFS clone copy..."
         ssh_run "$TARGET_NODE" "bash -se" <<EOF
@@ -555,6 +668,7 @@ ZVOL_DS='${zvol_ds}'
 ZVOL_DEV='${zvol_dev}'
 CLONE_DS='${zvol_ds}-migsrc'
 CLONE_DEV="/dev/zvol/\${CLONE_DS}"
+STAGE_DIR='${host_boot_stage}'
 MNT_SRC="/tmp/mig-src-${TARGET_VMID}-\$\$"
 MNT_DST="/tmp/mig-dst-${TARGET_VMID}-\$\$"
 LOOP_DEV=""
@@ -566,8 +680,11 @@ cleanup() {
     rmdir "\$MNT_DST" "\$MNT_SRC" 2>/dev/null
     [ -n "\$LOOP_DEV" ] && losetup -d "\$LOOP_DEV" 2>/dev/null
     zfs destroy "\$CLONE_DS" 2>/dev/null
+    rm -rf "\$STAGE_DIR" 2>/dev/null
 }
 trap cleanup EXIT
+
+${grub_install_snippet}
 
 zfs destroy "\$CLONE_DS" 2>/dev/null || true
 zfs clone "\${ZVOL_DS}@pre-grub" "\$CLONE_DS"
@@ -596,34 +713,16 @@ umount "\$MNT_SRC"
 # Fix /dev/vda -> /dev/vda1 in fstab
 sed -i -E 's|^/dev/vda([[:space:]]+)|/dev/vda1\1|' "\$MNT_DST/etc/fstab"
 
-mount --bind /dev "\$MNT_DST/dev"
-mount --bind /dev/pts "\$MNT_DST/dev/pts"
-mount --bind /proc "\$MNT_DST/proc"
-mount --bind /sys "\$MNT_DST/sys"
-[ -d "\$MNT_DST/run" ] && mount --bind /run "\$MNT_DST/run"
-
-if chroot "\$MNT_DST" /usr/sbin/grub-install --help 2>&1 | grep -q -- '--target'; then
-    chroot "\$MNT_DST" /usr/sbin/grub-install --target=i386-pc "\$LOOP_DEV"
-else
-    chroot "\$MNT_DST" /usr/sbin/grub-install --no-floppy "\$LOOP_DEV"
-fi
-rm -f "\$MNT_DST/boot/grub/device.map"
-chroot "\$MNT_DST" /usr/bin/env GRUB_DISABLE_OS_PROBER=true /usr/sbin/update-grub
-
-if [ -f "\$MNT_DST/boot/grub/i386-pc/core.img" ]; then
-    grep -q 'insmod part_msdos' "\$MNT_DST/boot/grub/grub.cfg"
-else
-    test -f "\$MNT_DST/boot/grub/core.img"
-fi
-grep -q 'vmlinuz-' "\$MNT_DST/boot/grub/grub.cfg"
+install_grub_on_mnt "\$MNT_DST" "\$LOOP_DEV" "\$STAGE_DIR"
 sync
 echo "[path-a] Partition + GRUB install VERIFIED on \$ZVOL_DEV"
 EOF
     else
-        log "INFO" "Installing GRUB into MBR via chroot on partitioned ZVOL ${zvol_dev}..."
+        log "INFO" "Installing GRUB into MBR on partitioned ZVOL ${zvol_dev}..."
         ssh_run "$TARGET_NODE" "bash -se" <<EOF
 set -euo pipefail
 ZVOL_DEV='${zvol_dev}'
+STAGE_DIR='${host_boot_stage}'
 MNT="/tmp/mig-grub-${TARGET_VMID}-\$\$"
 LOOP_DEV=""
 
@@ -633,8 +732,11 @@ cleanup() {
     umount "\$MNT" 2>/dev/null
     rmdir "\$MNT" 2>/dev/null
     [ -n "\$LOOP_DEV" ] && losetup -d "\$LOOP_DEV" 2>/dev/null
+    rm -rf "\$STAGE_DIR" 2>/dev/null
 }
 trap cleanup EXIT
+
+${grub_install_snippet}
 
 LOOP_DEV=\$(losetup -f -P --show "\$ZVOL_DEV")
 for i in 1 2 3 4 5; do [ -b "\${LOOP_DEV}p1" ] && break; sleep 1; done
@@ -642,28 +744,9 @@ for i in 1 2 3 4 5; do [ -b "\${LOOP_DEV}p1" ] && break; sleep 1; done
 
 mkdir -p "\$MNT"
 mount "\${LOOP_DEV}p1" "\$MNT"
-mount --bind /dev "\$MNT/dev"
-mount --bind /dev/pts "\$MNT/dev/pts"
-mount --bind /proc "\$MNT/proc"
-mount --bind /sys "\$MNT/sys"
-[ -d "\$MNT/run" ] && mount --bind /run "\$MNT/run"
-
-if chroot "\$MNT" /usr/sbin/grub-install --help 2>&1 | grep -q -- '--target'; then
-    chroot "\$MNT" /usr/sbin/grub-install --target=i386-pc "\$LOOP_DEV"
-else
-    chroot "\$MNT" /usr/sbin/grub-install --no-floppy "\$LOOP_DEV"
-fi
-rm -f "\$MNT/boot/grub/device.map"
-chroot "\$MNT" /usr/bin/env GRUB_DISABLE_OS_PROBER=true /usr/sbin/update-grub
-
-if [ -f "\$MNT/boot/grub/i386-pc/core.img" ]; then
-    grep -q 'insmod part_msdos' "\$MNT/boot/grub/grub.cfg"
-else
-    test -f "\$MNT/boot/grub/core.img"
-fi
-grep -q 'vmlinuz-' "\$MNT/boot/grub/grub.cfg"
+install_grub_on_mnt "\$MNT" "\$LOOP_DEV" "\$STAGE_DIR"
 sync
-echo "[path-a] GRUB chroot install VERIFIED on \$ZVOL_DEV"
+echo "[path-a] GRUB install VERIFIED on \$ZVOL_DEV"
 EOF
     fi
 }
