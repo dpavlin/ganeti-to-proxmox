@@ -217,6 +217,7 @@ import http.server
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.parse
 
@@ -339,6 +340,21 @@ url = f"http://127.0.0.1:{port}"
 env = dict(os.environ, SAFEQ_WEB_USER="admin", SAFEQ_WEB_PASS="testpass")
 
 try:
+    # 0. --pass-file fallback when SAFEQ_WEB_PASS is unset
+    with tempfile.NamedTemporaryFile("w", delete=False) as pf:
+        pf.write("testpass\n")
+        pass_file_path = pf.name
+    try:
+        env_no_pass = {k: v for k, v in os.environ.items() if k != "SAFEQ_WEB_PASS"}
+        env_no_pass["SAFEQ_WEB_USER"] = "admin"
+        out = subprocess.check_output(
+            ["python3", SCRIPT, "--url", url, "--pass-file", pass_file_path, "--list"],
+            env=env_no_pass,
+        ).decode()
+        assert "Laura Horvat" in out, out
+    finally:
+        os.unlink(pass_file_path)
+
     # 1. --list
     out = subprocess.check_output(["python3", SCRIPT, "--url", url, "--list"], env=env).decode()
     assert "Laura Horvat" in out and "Blagajna 1" in out, out
