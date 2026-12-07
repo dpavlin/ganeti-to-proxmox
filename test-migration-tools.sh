@@ -21,7 +21,7 @@ ok()   { PASS=$((PASS + 1)); printf '[PASS] %s\n' "$*"; }
 fail() { FAIL=$((FAIL + 1)); printf '[FAIL] %s\n' "$*" >&2; }
 
 echo "=== 1. Syntax Checks ==="
-for sh_file in inventory-migration.sh migrate-ganeti-to-pve.sh pve-zvol-snap-shell.sh verify-migrated-vm.sh verify-cluster-migration.sh lv-insert-part.sh migrate-to-kernel.sh; do
+for sh_file in inventory-migration.sh migrate-ganeti-to-pve.sh pve-zvol-snap-shell.sh verify-migrated-vm.sh verify-cluster-migration.sh lv-insert-part.sh migrate-to-kernel.sh safeq-web.sh; do
     if [[ -f "${SCRIPT_DIR}/${sh_file}" ]]; then
         if bash -n "${SCRIPT_DIR}/${sh_file}"; then
             ok "bash -n ${sh_file}"
@@ -31,7 +31,7 @@ for sh_file in inventory-migration.sh migrate-ganeti-to-pve.sh pve-zvol-snap-she
     fi
 done
 
-for py_file in pve-place.py blocksync-zvol.py; do
+for py_file in pve-place.py blocksync-zvol.py safeq-cashdesk-logout.py; do
     if python3 -m py_compile "${SCRIPT_DIR}/${py_file}"; then
         ok "py_compile ${py_file}"
     else
@@ -209,6 +209,168 @@ PY
     fi
 else
     echo "[SKIP] Cached inventory missing for pve-place.py regression test"
+fi
+
+echo "=== 4. safeq-cashdesk-logout.py Mock SafeQ HTTP End-to-End Tests ==="
+if python3 - "${SCRIPT_DIR}/safeq-cashdesk-logout.py" <<'PY'
+import http.server
+import os
+import subprocess
+import sys
+import threading
+import urllib.parse
+
+SCRIPT = sys.argv[1]
+
+state = {
+    "logged_in_cd1": True,
+    "money_cd1": 0.0,
+    "logged_in_cd2": True,
+    "money_cd2": 15.50,
+    "logoff_get_hits": 0,
+    "logoff_post_hits": 0,
+}
+
+class MockSafeQ(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, extra_headers=None):
+        raw = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=UTF-8")
+        self.send_header("Content-Length", str(len(raw)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _authed(self):
+        return "JSESSIONID=TESTSESSION" in self.headers.get("Cookie", "")
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/index.jsp":
+            self._send(200, "<form action='servlet/LoginServlet'><input name='f_login'><input name='f_pass'></form>")
+            return
+        if not self._authed():
+            self._send(302, "", {"Location": "/index.jsp"})
+            return
+        if parsed.path in ("/main.jsp", "/mod-credit/_CashDeskOperations.jsp"):
+            self._send(200, "<html>SafeQ OK</html>")
+            return
+        if parsed.path == "/mod-credit/CashDeskChoose.jsp":
+            rows = []
+            if state["logged_in_cd1"]:
+                rows.append(
+                    "<tr><td></td><td>&nbsp;&nbsp;Blagajna 1 - Logged user "
+                    "[<a href='CashDeskLogoff.jsp?cd_id=1&user_id=42'><b>Logout</b></a>] "
+                    "<strong>Laura Horvat (lhorvat)</strong></td></tr>"
+                )
+            else:
+                rows.append(
+                    "<tr><td></td><td>&nbsp;&nbsp;Blagajna 1 - <i>nobody logged</i> "
+                    "[<a href='CashDeskChoose.jsp?cd_id=1'>Login</a>]</td></tr>"
+                )
+            if state["logged_in_cd2"]:
+                rows.append(
+                    "<tr><td></td><td>&nbsp;&nbsp;Blagajna 2 - Logged user "
+                    "[<a href='CashDeskLogoff.jsp?cd_id=2&user_id=99'><b>Logout</b></a>] "
+                    "<strong>Marko (mmarko)</strong></td></tr>"
+                )
+            else:
+                rows.append(
+                    "<tr><td></td><td>&nbsp;&nbsp;Blagajna 2 - <i>nobody logged</i> "
+                    "[<a href='CashDeskChoose.jsp?cd_id=2'>Login</a>]</td></tr>"
+                )
+            self._send(200, "<html><table>" + "".join(rows) + "</table></html>")
+            return
+        if parsed.path == "/mod-credit/CashDeskLogoff.jsp":
+            state["logoff_get_hits"] += 1
+            cd_id = int(qs.get("cd_id", ["0"])[0])
+            uid = int(qs.get("user_id", ["0"])[0])
+            if cd_id == 1 and uid == 42 and state["money_cd1"] == 0.0:
+                state["logged_in_cd1"] = False
+                self._send(200, "<b>User Laura was logged off</b><script>top.frmMenu.document.location.reload();</script>")
+                return
+            if cd_id == 2 and uid == 99 and state["money_cd2"] != 0.0:
+                self._send(
+                    200,
+                    "<form id='frmSearch' method='post' action='/servlet/credit.LogoffServlet'>"
+                    "You have in cashdesk <b>15.50 EUR</b>"
+                    "<input type='hidden' name='user_id' value='99'>"
+                    "<input type='hidden' name='cd_id' value='2'>"
+                    "<input type='hidden' name='event' value='2'></form>"
+                )
+                return
+            self._send(500, "Unexpected CashDeskLogoff params")
+            return
+        self._send(404, "Not found")
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8")
+        form = urllib.parse.parse_qs(body)
+        if self.path == "/servlet/LoginServlet":
+            if form.get("f_login") == ["admin"] and form.get("f_pass") == ["testpass"]:
+                self._send(302, "", {"Set-Cookie": "JSESSIONID=TESTSESSION; Path=/", "Location": "/main.jsp"})
+            else:
+                self._send(200, "UNABLE TO LOGIN <input name='f_pass'>")
+            return
+        if self.path == "/servlet/credit.LogoffServlet" and self._authed():
+            state["logoff_post_hits"] += 1
+            cd_id = int(form.get("cd_id", ["0"])[0])
+            uid = int(form.get("user_id", ["0"])[0])
+            ev = form.get("event", [""])[0]
+            assert cd_id == 2 and uid == 99 and ev == "2", f"Bad POST form: {form}"
+            state["logged_in_cd2"] = False
+            state["money_cd2"] = 0.0
+            self._send(302, "", {"Location": "/mod-credit/_CashDeskOperations.jsp?event=0&xuid=99"})
+            return
+        self._send(403, "Forbidden")
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockSafeQ)
+port = srv.server_address[1]
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+url = f"http://127.0.0.1:{port}"
+env = dict(os.environ, SAFEQ_WEB_USER="admin", SAFEQ_WEB_PASS="testpass")
+
+try:
+    # 1. --list
+    out = subprocess.check_output(["python3", SCRIPT, "--url", url, "--list"], env=env).decode()
+    assert "Laura Horvat" in out and "Blagajna 1" in out, out
+    assert state["logoff_get_hits"] == 0
+
+    # 2. --dry-run must NOT call CashDeskLogoff.jsp
+    r = subprocess.run(["python3", SCRIPT, "--url", url, "--user", "laura", "--dry-run"], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert state["logoff_get_hits"] == 0 and state["logged_in_cd1"] is True
+
+    # 3. Zero-balance logout of Laura (immediate)
+    r = subprocess.run(["python3", SCRIPT, "--url", url, "--user", "laura"], env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and "LOGGED_OFF_ZERO_BALANCE" in r.stderr, r.stderr
+    assert state["logged_in_cd1"] is False and state["logoff_post_hits"] == 0
+
+    # 4. Non-zero balance must refuse without --close-period (exit 2)
+    r = subprocess.run(["python3", SCRIPT, "--url", url, "--user", "marko"], env=env, capture_output=True, text=True)
+    assert r.returncode == 2 and state["logged_in_cd2"] is True and state["logoff_post_hits"] == 0, r.stderr
+
+    # 5. Non-zero balance with --close-period closes period via POST LogoffServlet
+    r = subprocess.run(["python3", SCRIPT, "--url", url, "--user", "marko", "--close-period"], env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and "CLOSED_PERIOD_AND_LOGGED_OFF" in r.stderr, r.stderr
+    assert state["logged_in_cd2"] is False and state["logoff_post_hits"] == 1
+finally:
+    srv.shutdown()
+
+print("safeq-cashdesk-logout.py: login, list, dry-run safety, zero-bal logout, period-close logout OK")
+PY
+then
+    ok "safeq-cashdesk-logout.py mock HTTP end-to-end suite"
+else
+    fail "safeq-cashdesk-logout.py mock HTTP end-to-end suite"
 fi
 
 echo "=============================================================================="
