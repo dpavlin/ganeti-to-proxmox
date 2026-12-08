@@ -26,7 +26,8 @@ PVE_API_HOST="r1u36"
 STORAGE="zfs"
 SNAP_SIZE="2G"
 REPLICATION_SCHEDULE="*/15"
-STREAMS=4
+STREAMS=""
+STREAMS_DEFAULT=4
 
 INSTANCE_INPUT=""
 PHASE=""
@@ -133,6 +134,14 @@ ssh_run() {
     debug "SSH root@${host}: $*"
     "$KSSH" "${SSH_OPTS[@]}" "root@${host}" "$@"
 }
+
+# Default to 1 stream on oscar (1GbE LACP layer3+4 avoids 4-stream microburst retransmits)
+if [[ -z "$STREAMS" ]]; then
+    case "$GANETI_MASTER" in
+        r1u28*|r1u30*|r1u32*|oscar*) STREAMS=1 ;;
+        *) STREAMS="$STREAMS_DEFAULT" ;;
+    esac
+fi
 
 # ==============================================================================
 # One-time PVE cluster preparation (--init-pve)
@@ -361,8 +370,10 @@ PY
     INSPECT_OS_PRETTY="unknown"
     INSPECT_FS_USED="unknown"
     INSPECT_FS_PCT="unknown"
+    INSPECT_NET_IFACES=""
     NEED_PATH_A="false"
     PATH_A_ACTION="none"
+    PVE_NET_PCI_ARGS=""
 
     if [[ "$GNT_OS_FAMILY" == "linux" && "$SKIP_INSPECT" == false && -f "$LV_INSPECT_SH" ]]; then
         local first_lv="${GNT_LVS_CSV%%,*}"
@@ -371,16 +382,38 @@ PY
             local dbg_f=""
             [[ "$DEBUG" == true ]] && dbg_f="--debug"
             if cat "$LV_INSPECT_SH" | "$KSSH" "${SSH_OPTS[@]}" "root@${GNT_PNODE_SHORT}" "sh -s -- --dry-run --snap-size ${SNAP_SIZE} ${dbg_f} /dev/${first_lv}" > "${WORK_DIR}/lvm-inspect-disk0.txt" 2> "${WORK_DIR}/lvm-inspect-disk0.err"; then
-                while IFS='=' read -r k v; do
-                    case "$k" in
-                        INSPECT_PART_STATUS|INSPECT_NEWEST_KERNEL|INSPECT_HAS_GRUB_I386|INSPECT_HAS_GRUB_CFG|INSPECT_HAS_INSMOD_MSDOS|INSPECT_OS_PRETTY|INSPECT_FS_USED|INSPECT_FS_PCT)
-                            printf -v "$k" '%s' "$v" ;;
-                    esac
-                done < "${WORK_DIR}/lvm-inspect-disk0.txt"
                 rm -f "${WORK_DIR}/lvm-inspect-disk0.err"
             else
                 log "WARN" "Snapshot inspection failed (see ${WORK_DIR}/lvm-inspect-disk0.err); continuing with Ganeti metadata."
             fi
+        fi
+    fi
+
+    if [[ -f "${WORK_DIR}/lvm-inspect-disk0.txt" ]]; then
+        while IFS='=' read -r k v; do
+            case "$k" in
+                INSPECT_PART_STATUS|INSPECT_NEWEST_KERNEL|INSPECT_HAS_GRUB_I386|INSPECT_HAS_GRUB_CFG|INSPECT_HAS_INSMOD_MSDOS|INSPECT_OS_PRETTY|INSPECT_FS_USED|INSPECT_FS_PCT|INSPECT_NET_IFACES)
+                    printf -v "$k" '%s' "$v" ;;
+            esac
+        done < "${WORK_DIR}/lvm-inspect-disk0.txt"
+    fi
+
+    # Auto-pin netN PCI slots when guest uses systemd predictable ens<4..9> names
+    # (Ganeti QEMU puts net0 at 0x5 -> ens5, whereas Proxmox default is 0x12 -> ens18)
+    if [[ "$GNT_OS_FAMILY" == "linux" && -n "$INSPECT_NET_IFACES" ]]; then
+        local _ens_slots=() _tok _slot _nidx=0
+        IFS=',' read -ra _if_list <<< "$INSPECT_NET_IFACES"
+        for _tok in "${_if_list[@]}"; do
+            if [[ "$_tok" =~ ^ens([4-9])$ ]]; then
+                _ens_slots+=( "${BASH_REMATCH[1]}" )
+            fi
+        done
+        if [[ "${#_ens_slots[@]}" -gt 0 ]]; then
+            for _slot in "${_ens_slots[@]}"; do
+                PVE_NET_PCI_ARGS+="${PVE_NET_PCI_ARGS:+ }-set device.net${_nidx}.addr=0x$(printf '%x' "$_slot")"
+                _nidx=$((_nidx + 1))
+            done
+            log "INFO" "Detected systemd predictable NIC(s) (${INSPECT_NET_IFACES}); pinning PVE PCI args: ${PVE_NET_PCI_ARGS}"
         fi
     fi
 
@@ -510,8 +543,12 @@ EOF
 }
 
 build_description() {
+    local cluster_fqdn="cluster.gnt.ffzg.hr"
+    case "$GANETI_MASTER" in
+        r1u28*|r1u30*|r1u32*|oscar*) cluster_fqdn="oscar.gnt.ffzg.hr" ;;
+    esac
     cat <<EOF
-Migrated from Ganeti cluster \`cluster.gnt.ffzg.hr\`
+Migrated from Ganeti cluster \`${cluster_fqdn}\`
 - **Original FQDN:** \`${INSTANCE_FQDN}\`
 - **Ganeti UUID:** \`${GNT_UUID}\` (serial \`${GNT_SERIAL}\`)
 - **Created / Modified:** \`${GNT_CTIME}\` / \`${GNT_MTIME}\`
@@ -978,6 +1015,9 @@ phase_pass1() {
             IFS='|' read -r nidx nmac nvlan <<< "$spec"
             qm_args+=( "--net${nidx}" "virtio=${nmac},bridge=vmbr0,tag=${nvlan},firewall=0,link_down=1" )
         done
+        if [[ -n "$PVE_NET_PCI_ARGS" ]]; then
+            qm_args+=( "--args" "$PVE_NET_PCI_ARGS" )
+        fi
 
         debug "Exec on ${TARGET_NODE}: ${qm_args[*]}"
         ssh_run "$TARGET_NODE" "$(printf '%q ' "${qm_args[@]}")"

@@ -40,6 +40,7 @@ Usage: $(basename "$0") <instance_fqdn> [options]
 
 Options:
   --mode <before|testboot|after>  Verification mode (default: after)
+  --ganeti <host>                 Ganeti master node (default: $GANETI_MASTER)
   --ip <ipv4>                     Override guest IPv4 address
   --via <host>                    Override probe jump host (default: auto by VLAN)
   --ports "22 80 443 ..."         TCP ports to probe (default: "$PORTS")
@@ -60,6 +61,7 @@ die() { log "FATAL" "$*"; exit 1; }
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --mode)      MODE="$2"; shift 2 ;;
+        --ganeti)    GANETI_MASTER="$2"; shift 2 ;;
         --ip)        OVERRIDE_IP="$2"; shift 2 ;;
         --via)       OVERRIDE_VIA="$2"; shift 2 ;;
         --ports)     PORTS="$2"; shift 2 ;;
