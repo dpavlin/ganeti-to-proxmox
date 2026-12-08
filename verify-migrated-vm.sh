@@ -112,19 +112,27 @@ if [[ -n "${GNT_NIC_SPECS_CSV:-}" ]]; then
     PRIMARY_MAC="${PRIMARY_MAC,,}"
 fi
 
-# Resolve guest IP
+# Resolve guest IP: prefer explicit --ip, then static INSPECT_NET_IP, then MAC-matched ARP
+# (avoids hitting a proxy/CNAME when <short>.ffzg.hr differs from the VM's DHCP IP),
+# then DNS (<instance>, <instance>.dhcp.ffzg.hr, <instance>.ffzg.hr).
 GUEST_IP="${OVERRIDE_IP:-}"
 if [[ -z "$GUEST_IP" && -n "$INSPECT_NET_IP" && "$INSPECT_NET_IP" != "unknown" ]]; then
     GUEST_IP="$INSPECT_NET_IP"
 fi
+if [[ -z "$GUEST_IP" && -n "$PRIMARY_MAC" ]]; then
+    GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@${VLAN1_PROBE}" "ip -4 neigh show | awk 'tolower(\$5)==\"${PRIMARY_MAC}\" {print \$1; exit}'" 2>/dev/null || true)"
+fi
+if [[ -z "$GUEST_IP" && -n "$PRIMARY_MAC" ]]; then
+    GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@deenes.ffzg.hr" "ip -4 neigh show | awk 'tolower(\$5)==\"${PRIMARY_MAC}\" {print \$1; exit}'" 2>/dev/null || true)"
+fi
+if [[ -z "$GUEST_IP" && -n "$PRIMARY_MAC" ]]; then
+    GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@deenes.ffzg.hr" "awk -v mac='${PRIMARY_MAC}' '/^lease /{ip=\$2} /hardware ethernet/{m=tolower(\$3); sub(/;/,\"\",m); if(m==mac) last=ip} END{if(last) print last}' /var/lib/dhcp/dhcpd.leases 2>/dev/null" 2>/dev/null || true)"
+fi
 if [[ -z "$GUEST_IP" ]]; then
-    for cand in "${INSTANCE}" "${INSTANCE}.ffzg.hr" "${INSTANCE}.dhcp.ffzg.hr"; do
+    for cand in "${INSTANCE}.dhcp.ffzg.hr" "${INSTANCE}" "${INSTANCE}.ffzg.hr"; do
         GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@${VLAN1_PROBE}" "getent ahostsv4 '${cand}' 2>/dev/null | awk '{print \$1; exit}'" 2>/dev/null || true)"
         [[ -n "$GUEST_IP" ]] && break
     done
-fi
-if [[ -z "$GUEST_IP" && -n "$PRIMARY_MAC" ]]; then
-    GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@${VLAN1_PROBE}" "ip -4 neigh show | awk 'tolower(\$5)==\"${PRIMARY_MAC}\" {print \$1; exit}'" 2>/dev/null || true)"
 fi
 
 # Select probe host by VLAN / subnet

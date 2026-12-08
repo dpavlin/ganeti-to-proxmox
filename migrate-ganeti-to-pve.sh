@@ -669,6 +669,18 @@ install_grub_on_mnt() {
         fi
     fi
 
+    # Preserve legacy eth0/eth1 naming when guest /etc/network/interfaces expects eth*
+    # (switching from Ganeti host kernel 3.16 to Debian 9+/12 kernel 4.9+/6.1+ would
+    # otherwise rename eth0 -> ens18 under systemd predictable naming).
+    local extra_kargs=""
+    if grep -qhE '^\s*(auto|allow-hotplug|iface)\s+eth[0-9]+' "$mnt/etc/network/interfaces" "$mnt/etc/network/interfaces.d/"* 2>/dev/null; then
+        extra_kargs="net.ifnames=0 biosdevname=0"
+        echo "[path-a] Guest expects eth* interface names -> adding '${extra_kargs}' to GRUB cmdline"
+        if [ -f "$mnt/etc/default/grub" ] && ! grep -q 'net.ifnames=0' "$mnt/etc/default/grub"; then
+            echo 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX net.ifnames=0 biosdevname=0"' >> "$mnt/etc/default/grub"
+        fi
+    fi
+
     if [ "$use_guest_grub" -eq 1 ]; then
         echo "[path-a] Using guest chroot grub-install + update-grub..."
         mount --bind /dev "$mnt/dev"
@@ -718,7 +730,7 @@ install_grub_on_mnt() {
             echo "    insmod part_msdos"
             echo "    insmod ext2"
             echo "    search --no-floppy --fs-uuid --set=root ${root_uuid}"
-            echo "    linux /boot/${vmlinuz_base} root=UUID=${root_uuid} ro console=tty0 console=ttyS0,38400"
+            echo "    linux /boot/${vmlinuz_base} root=UUID=${root_uuid} ro console=tty0 console=ttyS0,38400${extra_kargs:+ ${extra_kargs}}"
             if [ -n "$initrd_base" ]; then
                 echo "    initrd /boot/${initrd_base}"
             fi
