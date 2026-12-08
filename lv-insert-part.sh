@@ -180,14 +180,16 @@ run_dry_run_inspect() {
 	MOUNT_SRC="$SNAP_DEV"
 	PART_STATUS="unpartitioned"
 	if [ -n "$PTTYPE" ]; then
-		PART_STATUS="partitioned:$PTTYPE"
 		LOOP_DEV=$(losetup -f -P -r --show "$SNAP_DEV")
 		CLEANUP_LOOP="$LOOP_DEV"
 		if [ -b "${LOOP_DEV}p1" ]; then
+			PART_STATUS="partitioned:$PTTYPE"
 			MOUNT_SRC="${LOOP_DEV}p1"
 			FSTYPE=$(blkid -c /dev/null -s TYPE -o value "$MOUNT_SRC" 2>/dev/null || true)
 			UUID=$(blkid -c /dev/null -s UUID -o value "$MOUNT_SRC" 2>/dev/null || true)
 			LABEL=$(blkid -c /dev/null -s LABEL -o value "$MOUNT_SRC" 2>/dev/null || true)
+		else
+			dbg "blkid reported PTTYPE=$PTTYPE but ${LOOP_DEV}p1 does not exist (stray boot signature on raw fs); treating as unpartitioned"
 		fi
 	fi
 
