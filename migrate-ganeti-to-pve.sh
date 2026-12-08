@@ -756,6 +756,12 @@ install_grub_on_mnt() {
 GRUB_EOF
 
     if [[ "$PATH_A_ACTION" == "partition-and-grub" ]]; then
+        local grow_gb=0 fs_pct_num=0
+        fs_pct_num="${INSPECT_FS_PCT%\%}"
+        if [[ "$fs_pct_num" =~ ^[0-9]+$ && "$fs_pct_num" -ge 95 ]]; then
+            grow_gb=3
+            log "INFO" "Source root filesystem is ${INSPECT_FS_PCT} full -> auto-expanding PVE ZVOL ${zvol_ds} by +${grow_gb}G before partition-and-grub..."
+        fi
         log "INFO" "Injecting 1 MiB MBR partition table on ZVOL ${zvol_ds} using ZFS clone copy..."
         ssh_run "$TARGET_NODE" "bash -se" <<EOF
 set -euo pipefail
@@ -767,6 +773,8 @@ STAGE_DIR='${host_boot_stage}'
 MNT_SRC="/tmp/mig-src-${TARGET_VMID}-\$\$"
 MNT_DST="/tmp/mig-dst-${TARGET_VMID}-\$\$"
 LOOP_DEV=""
+GROW_GB='${grow_gb}'
+VMID='${TARGET_VMID}'
 
 cleanup() {
     set +e
@@ -788,6 +796,15 @@ udevadm settle || sleep 2
 UUID=\$(blkid -s UUID -o value "\$CLONE_DEV")
 LABEL=\$(blkid -s LABEL -o value "\$CLONE_DEV" || true)
 echo "[path-a] Source ext4 UUID=\$UUID LABEL=\${LABEL:-none}"
+
+# If source filesystem is >=95% full, expand target ZVOL before partitioning so rsync has headroom
+if [ "\$GROW_GB" -gt 0 ]; then
+    cur_b=\$(zfs get -Hp -o value volsize "\$ZVOL_DS")
+    new_b=\$((cur_b + GROW_GB * 1073741824))
+    echo "[path-a] Expanding \$ZVOL_DS volsize: \${cur_b} -> \${new_b} bytes (+\${GROW_GB}G)"
+    zfs set "volsize=\${new_b}" "\$ZVOL_DS"
+    udevadm settle || sleep 2
+fi
 
 # Wipe legacy raw filesystem superblock so GRUB embeds cleanly without blocklists,
 # then write MBR partition starting at sector 2048 (1 MiB)
@@ -823,6 +840,9 @@ fi
 
 install_grub_on_mnt "\$MNT_DST" "\$LOOP_DEV" "\$STAGE_DIR"
 sync
+if [ "\$GROW_GB" -gt 0 ]; then
+    qm rescan --vmid "\$VMID" >/dev/null 2>&1 || true
+fi
 echo "[path-a] Partition + GRUB install VERIFIED on \$ZVOL_DEV"
 EOF
     else
@@ -1215,9 +1235,10 @@ phase_cutover() {
     IFS=',' read -ra _lvs <<< "$GNT_LVS_CSV"
     for i in "${!_dsizes[@]}"; do
         local zvol_ds="${STORAGE}/vm-${TARGET_VMID}-disk-${i}"
+        local size_mb="${_dsizes[$i]}"
         ssh_run "$TARGET_NODE" "zfs list -t snapshot '${zvol_ds}@pass1' >/dev/null 2>&1" \
             || die "Missing ${zvol_ds}@pass1 — run --phase pass1 first."
-        ssh_run "$TARGET_NODE" "zfs rollback -r '${zvol_ds}@pass1'"
+        ssh_run "$TARGET_NODE" "zfs rollback -r '${zvol_ds}@pass1' && cur_b=\$(zfs get -Hp -o value volsize '${zvol_ds}') && exp_b=\$(( ${size_mb} * 1048576 )) && [ \"\$cur_b\" -eq \"\$exp_b\" ] || zfs set volsize=${size_mb}M '${zvol_ds}'"
     done
 
     # START DOWNTIME WINDOW (skip redundant delta sync if instance was already ADMIN_down)
