@@ -802,6 +802,14 @@ MKFS_ARGS=(-F -O '^metadata_csum,^orphan_file,^64bit' -U "\$UUID")
 mkfs.ext4 "\${MKFS_ARGS[@]}" "\${LOOP_DEV}p1"
 
 mkdir -p "\$MNT_SRC" "\$MNT_DST"
+# Replay journal & repair any pre-existing ext4 metadata errors on the disposable ZFS clone
+# (leaves @pass1/@pre-grub and source Ganeti LV 100% untouched; exit >= 4 is fatal)
+fsck_rc=0
+e2fsck -f -y "\$CLONE_DEV" || fsck_rc=\$?
+if [ "\$fsck_rc" -ge 4 ]; then
+    echo "[path-a] FATAL: e2fsck failed on clone \$CLONE_DEV (rc=\$fsck_rc)" >&2
+    exit "\$fsck_rc"
+fi
 mount -o ro "\$CLONE_DEV" "\$MNT_SRC"
 mount "\${LOOP_DEV}p1" "\$MNT_DST"
 rsync -aHAX --numeric-ids "\$MNT_SRC/" "\$MNT_DST/"
