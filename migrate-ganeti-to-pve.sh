@@ -840,11 +840,11 @@ fi
 
 install_grub_on_mnt "\$MNT_DST" "\$LOOP_DEV" "\$STAGE_DIR"
 sync
-if [ "\$GROW_GB" -gt 0 ]; then
-    qm rescan --vmid "\$VMID" >/dev/null 2>&1 || true
-fi
 echo "[path-a] Partition + GRUB install VERIFIED on \$ZVOL_DEV"
 EOF
+        if [[ "$grow_gb" -gt 0 ]]; then
+            ssh_run "$TARGET_NODE" "qm rescan --vmid '${TARGET_VMID}' >/dev/null 2>&1 || true"
+        fi
     else
         log "INFO" "Installing GRUB into MBR on partitioned ZVOL ${zvol_dev}..."
         ssh_run "$TARGET_NODE" "bash -se" <<EOF
