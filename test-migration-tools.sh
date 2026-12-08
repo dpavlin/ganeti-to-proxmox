@@ -21,7 +21,7 @@ ok()   { PASS=$((PASS + 1)); printf '[PASS] %s\n' "$*"; }
 fail() { FAIL=$((FAIL + 1)); printf '[FAIL] %s\n' "$*" >&2; }
 
 echo "=== 1. Syntax Checks ==="
-for sh_file in inventory-migration.sh migrate-ganeti-to-pve.sh pve-zvol-snap-shell.sh verify-migrated-vm.sh verify-cluster-migration.sh lv-insert-part.sh migrate-to-kernel.sh safeq-web.sh; do
+for sh_file in inventory-migration.sh migrate-ganeti-to-pve.sh pve-zvol-snap-shell.sh pve-zvol-zfs-backup.sh verify-migrated-vm.sh verify-cluster-migration.sh lv-insert-part.sh migrate-to-kernel.sh safeq-web.sh; do
     if [[ -f "${SCRIPT_DIR}/${sh_file}" ]]; then
         if bash -n "${SCRIPT_DIR}/${sh_file}"; then
             ok "bash -n ${sh_file}"
