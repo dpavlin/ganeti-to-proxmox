@@ -696,8 +696,16 @@ install_grub_on_mnt() {
         fi
         rm -f "$mnt/boot/grub/device.map"
         chroot "$mnt" /usr/bin/env GRUB_DISABLE_OS_PROBER=true /usr/sbin/update-grub
-    else
-        echo "[path-a] Guest lacks grub-install; using Proxmox host grub-install.real (i386-pc)..."
+
+        # Old Debian 8 chroot grub-probe can miss loop0p1 partition table and omit part_msdos
+        if [ -f "$mnt/boot/grub/i386-pc/core.img" ] && ! grep -q 'insmod part_msdos' "$mnt/boot/grub/grub.cfg"; then
+            echo "[path-a] Guest chroot update-grub omitted 'insmod part_msdos' (old grub-probe on loop device); falling back to Proxmox host grub-install.real (2.06)..."
+            use_guest_grub=0
+        fi
+    fi
+
+    if [ "$use_guest_grub" -eq 0 ]; then
+        echo "[path-a] Using Proxmox host grub-install.real (i386-pc)..."
         local grub_bin="/usr/sbin/grub-install.real"
         [ -x "$grub_bin" ] || grub_bin="/usr/sbin/grub-install"
         mkdir -p "$mnt/boot/grub"
