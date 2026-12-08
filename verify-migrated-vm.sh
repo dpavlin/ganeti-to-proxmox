@@ -242,7 +242,7 @@ if [[ "$MODE" == "testboot" ]]; then
         bad "VMID ${TARGET_VMID} is NOT running"
     fi
 
-    if grep -qiE 'login:|EXT[34]-fs|systemd|syslog|Raise network|Starting |A start job is running|Debian GNU/Linux|Ubuntu ' "$OUT"; then
+    if grep -qiE 'login:|EXT[34]-fs|systemd|syslog|Raise network|Starting |A start job is running|Job [^ ]+/start running|Debian GNU/Linux|Ubuntu ' "$OUT"; then
         ok "Guest OS boot confirmed on serial/VGA console"
     else
         bad "No guest OS boot confirmation on serial/VGA console (check ${OUT})"
