@@ -1140,6 +1140,8 @@ EOF
                     ssh_run "$TARGET_NODE" "qm set '${TARGET_VMID}' --args '${PVE_NET_PCI_ARGS}'"
                 fi
             fi
+        else
+            die "Both Ganeti and Proxmox ZVOL fallback inspection failed for Linux guest ${INSTANCE_FQDN}; refusing to proceed without OS/NIC inspection."
         fi
     fi
 

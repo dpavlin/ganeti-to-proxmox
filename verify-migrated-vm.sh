@@ -242,10 +242,10 @@ if [[ "$MODE" == "testboot" ]]; then
         bad "VMID ${TARGET_VMID} is NOT running"
     fi
 
-    if grep -qiE 'login:|EXT[34]-fs|systemd|syslog' "$OUT"; then
+    if grep -qiE 'login:|EXT[34]-fs|systemd|syslog|Raise network|Starting ' "$OUT"; then
         ok "Guest OS boot confirmed on serial/VGA console"
     else
-        warn "No login prompt yet (VM may still be booting or running fsck; re-run --mode testboot in 10s)"
+        bad "No guest OS boot confirmation on serial/VGA console (check ${OUT})"
     fi
 
     echo "Summary: PASS=${PASS} WARN=${WARN} FAIL=${FAIL} (log: ${OUT})"
@@ -269,7 +269,7 @@ if [[ "$MODE" == "after" ]]; then
             bad "ICMP check failed for ${GUEST_IP}"
         fi
     else
-        warn "No guest IP resolved for ICMP check"
+        bad "No guest IP resolved for ICMP check (pass --ip <ipv4> or check DHCP/DNS)"
     fi
 
     # 2. ARP MAC verification (only inspect the --- ARP --- section, never EXPECTED_MAC header)
@@ -279,7 +279,7 @@ if [[ "$MODE" == "after" ]]; then
         elif [[ -n "$GUEST_IP" ]]; then
             bad "ARP MAC mismatch or FAILED (expected ${PRIMARY_MAC})"
         else
-            warn "ARP MAC check skipped (no guest IP resolved)"
+            bad "ARP MAC check could not run (no guest IP resolved)"
         fi
     fi
 
@@ -315,6 +315,8 @@ if [[ "$MODE" == "after" ]]; then
 
     if printf '%s\n' "$pve_chk" | grep -qE "^${TARGET_VMID}-0[[:space:]].*[[:space:]]0[[:space:]]+OK"; then
         ok "pvesr job ${TARGET_VMID}-0 is OK (FailCount=0)"
+    elif [[ "$RUN_PVESR" == true ]]; then
+        bad "pvesr job ${TARGET_VMID}-0 not OK after --run-pvesr"
     elif printf '%s\n' "$pve_chk" | grep -qE "^${TARGET_VMID}-0[[:space:]]"; then
         warn "pvesr job ${TARGET_VMID}-0 exists (pending first sync or non-OK — check with --run-pvesr)"
     else
