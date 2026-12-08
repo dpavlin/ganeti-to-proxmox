@@ -86,7 +86,7 @@ Options:
   --node <pve_node>     Override auto-placed primary PVE node
   --replica <pve_node>  Override auto-placed pvesr replica node ('none' to disable)
   --pool <pool>         Override auto-selected PVE pool (infosl|library|research|archive|dept)
-  --cpu <type>          Override QEMU CPU type (default: kvm64)
+  --cpu <type>          Override QEMU CPU type (default: x86-64-v2-AES)
   --snap-size <size>    Ganeti LVM COW snapshot size for Pass 1 (default: $SNAP_SIZE)
   --streams <N>         Parallel SSH streams with strict sequential ZVOL write (default: $STREAMS)
   --skip-inspect        Skip read-only LVM snapshot guest inspection on disk0
@@ -498,7 +498,7 @@ PY
         fi
     fi
 
-    TARGET_CPU="${OVERRIDE_CPU:-kvm64}"
+    TARGET_CPU="${OVERRIDE_CPU:-x86-64-v2-AES}"
     TARGET_ONBOOT=0
     [[ "$GNT_STATUS" == "running" ]] && TARGET_ONBOOT=1
     TARGET_BALLOON=0
