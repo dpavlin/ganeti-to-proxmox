@@ -422,7 +422,7 @@ PY
     # rather than /boot/grub/i386-pc/core.img, so do not trigger Path A on VMs
     # already booting an internal kernel with an existing partition table & grub.cfg.
     if [[ "$GNT_OS_FAMILY" == "linux" ]]; then
-        if [[ "$INSPECT_PART_STATUS" == "unpartitioned" ]] || [[ -n "$GNT_KERNEL_PATH" && "$GNT_ROOT_PATH" == "/dev/vda" ]]; then
+        if [[ "$INSPECT_PART_STATUS" == "unpartitioned" ]] || [[ "$INSPECT_PART_STATUS" != partitioned* && -n "$GNT_KERNEL_PATH" && "$GNT_ROOT_PATH" == "/dev/vda" ]]; then
             NEED_PATH_A="true"
             PATH_A_ACTION="partition-and-grub"
         elif [[ -n "$GNT_KERNEL_PATH" ]] || [[ "$INSPECT_HAS_GRUB_CFG" == "0" ]]; then
