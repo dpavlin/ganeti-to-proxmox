@@ -297,7 +297,7 @@ if [[ "$MODE" == "after" ]]; then
 
     # 4. PVE VM running + tap RX packets + ZFS usage + pvesr replication
     pve_chk="$("$KSSH" "${SSH_OPTS[@]}" "root@${TARGET_NODE}" \
-        "qm status '${TARGET_VMID}'; echo '--- TAP ---'; for t in /sys/class/net/tap${TARGET_VMID}i*; do [ -e \"\$t\" ] && echo \"\$(basename \"\$t\") rx=\$(cat \"\$t/statistics/rx_packets\") tx=\$(cat \"\$t/statistics/tx_packets\")\"; done; echo '--- ZFS ---'; zfs list -H -o name,used,refer,volsize,compressratio -r zfs | grep 'vm-${TARGET_VMID}-'; echo '--- PVESR ---'; $([[ "$RUN_PVESR" == true ]] && echo "pvesr run --id '${TARGET_VMID}-0' || true;") pvesr status | grep -E '^JobID|^${TARGET_VMID}-0 ' || true")"
+        "qm status '${TARGET_VMID}'; echo '--- TAP ---'; for t in /sys/class/net/tap${TARGET_VMID}i*; do [ -e \"\$t\" ] && echo \"\$(basename \"\$t\") rx=\$(cat \"\$t/statistics/rx_packets\") tx=\$(cat \"\$t/statistics/tx_packets\")\"; done; echo '--- ZFS ---'; zfs list -H -o name,used,refer,volsize,compressratio -r zfs | grep 'vm-${TARGET_VMID}-'; echo '--- PVESR ---'; $([[ "$RUN_PVESR" == true ]] && echo "pvesr run --id '${TARGET_VMID}-0' || true; for i in \$(seq 120); do pvesr status | grep -qE '^${TARGET_VMID}-0 .*SYNCING' || break; echo '[wait] ${TARGET_VMID}-0 SYNCING (initial/large sync), polling 10s' >&2; sleep 10; done;") pvesr status | grep -E '^JobID|^${TARGET_VMID}-0 ' || true")"
     printf '\n=== PVE HOST CHECK (%s) ===\n%s\n' "$TARGET_NODE" "$pve_chk" | tee -a "$OUT"
 
     if printf '%s\n' "$pve_chk" | grep -q '^status: running'; then
