@@ -50,7 +50,7 @@ Every running VM must finish with **`FAIL=0`** across all checks:
 2. **ICMP reachability:** Strictly `0% packet loss` (regex `(^|[^0-9])0% packet loss` — never substring-match `100%`).
 3. **ARP MAC verification:** Exact Ganeti MAC observed in `--- ARP ---` (never self-match `EXPECTED_MAC=`). IP resolution priority: `--ip` -> static `INSPECT_NET_IP` -> MAC lookup in `r1u34`/`deenes` ARP -> `deenes:/var/lib/dhcp/dhcpd.leases` by MAC -> `<vm>.dhcp.ffzg.hr` -> `<vm>` -> `<vm>.ffzg.hr`. (For multi-NIC VMs where `eth0` is DHCP and `eth1` is static RFC1918, pass `--ip <eth0-ip>` explicitly.)
 4. **Live guest NIC traffic:** `tap<vmid>i0` `rx_packets > 0` (catches silent `eth0 -> ens18` or `ens5 -> ens18` renames immediately).
-5. **Replication:** `pvesr` job `<vmid>-0` `State=OK`, `FailCount=0` after `--run-pvesr`.
+5. **Replication:** `pvesr` job `<vmid>-0` `State=OK`, `FailCount=0` after `--run-pvesr` (verify waits up to 20 min while a large initial sync is `SYNCING` and holds `pvesr.lck`).
 6. **Zero split-brain:** Source Ganeti instance is `ADMIN_down` (kept untouched as instant rollback hold).
 
 ## 6. Known Platform Traps (Auto-Handled by Scripts)
