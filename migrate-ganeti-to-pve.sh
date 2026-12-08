@@ -1236,9 +1236,10 @@ phase_cutover() {
     for i in "${!_dsizes[@]}"; do
         local zvol_ds="${STORAGE}/vm-${TARGET_VMID}-disk-${i}"
         local size_mb="${_dsizes[$i]}"
+        local exp_b=$(( size_mb * 1048576 ))
         ssh_run "$TARGET_NODE" "zfs list -t snapshot '${zvol_ds}@pass1' >/dev/null 2>&1" \
             || die "Missing ${zvol_ds}@pass1 — run --phase pass1 first."
-        ssh_run "$TARGET_NODE" "zfs rollback -r '${zvol_ds}@pass1' && cur_b=\$(zfs get -Hp -o value volsize '${zvol_ds}') && exp_b=\$(( ${size_mb} * 1048576 )) && [ \"\$cur_b\" -eq \"\$exp_b\" ] || zfs set volsize=${size_mb}M '${zvol_ds}'"
+        ssh_run "$TARGET_NODE" "zfs rollback -r '${zvol_ds}@pass1' && cur_b=\$(zfs get -Hp -o value volsize '${zvol_ds}') && { [ \"\$cur_b\" -eq '${exp_b}' ] || zfs set volsize='${exp_b}' '${zvol_ds}'; }"
     done
 
     # START DOWNTIME WINDOW (skip redundant delta sync if instance was already ADMIN_down)
