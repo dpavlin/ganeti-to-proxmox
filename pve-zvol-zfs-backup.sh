@@ -24,7 +24,7 @@ ZAMD_BASE="${ZAMD_BASE:-zamd/pve-zvol}"
 SNAP_PREFIX="${SNAP_PREFIX:-zamd-}"
 PVE_KEEP_SNAPS="${PVE_KEEP_SNAPS:-2}"
 SSH_CIPHER="${SSH_CIPHER:-aes128-gcm@openssh.com}"
-SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null)
+SSH_OPTS=(-n -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null)
 
 TAG="$(date +%Y-%m-%d)"
 while [[ $# -gt 0 ]]; do
