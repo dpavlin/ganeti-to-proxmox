@@ -46,9 +46,9 @@ sleep 18
 
 ## 5. Mandatory Verification Gates (`verify-migrated-vm.sh`)
 Every running VM must finish with **`FAIL=0`** across all checks:
-1. **Isolated `testboot` console (`--mode testboot`):** `status: running` AND guest OS boot output on `ttyS0` or VGA `0xb8000` (`login:`, `EXT[34]-fs`, `systemd`, `syslog`, `Raise network`, `Starting `).
+1. **Isolated `testboot` console (`--mode testboot`):** `status: running` AND guest OS boot output on `ttyS0` or VGA `0xb8000` (`login:`, `EXT[34]-fs`, `systemd`, `syslog`, `Raise network`, `Starting `, `A start job is running`, `Job <unit>/start running`, `Debian GNU/Linux`). For framebuffer-only guests (`bochs_drm`), capture `printf "screendump /tmp/vga-<id>.ppm\nquit\n" | qm monitor <id>` and verify visually before cutover.
 2. **ICMP reachability:** Strictly `0% packet loss` (regex `(^|[^0-9])0% packet loss` — never substring-match `100%`).
-3. **ARP MAC verification:** Exact Ganeti MAC observed in `--- ARP ---` (never self-match `EXPECTED_MAC=`). IP resolution priority: `--ip` -> static `INSPECT_NET_IP` -> MAC lookup in `r1u34`/`deenes` ARP -> `deenes:/var/lib/dhcp/dhcpd.leases` by MAC -> `<vm>.dhcp.ffzg.hr` -> `<vm>` -> `<vm>.ffzg.hr`.
+3. **ARP MAC verification:** Exact Ganeti MAC observed in `--- ARP ---` (never self-match `EXPECTED_MAC=`). IP resolution priority: `--ip` -> static `INSPECT_NET_IP` -> MAC lookup in `r1u34`/`deenes` ARP -> `deenes:/var/lib/dhcp/dhcpd.leases` by MAC -> `<vm>.dhcp.ffzg.hr` -> `<vm>` -> `<vm>.ffzg.hr`. (For multi-NIC VMs where `eth0` is DHCP and `eth1` is static RFC1918, pass `--ip <eth0-ip>` explicitly.)
 4. **Live guest NIC traffic:** `tap<vmid>i0` `rx_packets > 0` (catches silent `eth0 -> ens18` or `ens5 -> ens18` renames immediately).
 5. **Replication:** `pvesr` job `<vmid>-0` `State=OK`, `FailCount=0` after `--run-pvesr`.
 6. **Zero split-brain:** Source Ganeti instance is `ADMIN_down` (kept untouched as instant rollback hold).
@@ -57,6 +57,9 @@ Every running VM must finish with **`FAIL=0`** across all checks:
 - **Debian 9+ `ens5`/`ens6` guests (`INSPECT_NET_IFACES=ens<4..9>`):** Ganeti puts `net0` at PCI `0x5` (`ens5`); Proxmox defaults to `0x12` (`ens18`). `migrate-ganeti-to-pve.sh` auto-pins `--args '-set device.netN.addr=0x<slot>'`.
 - **Host-kernel -> internal-kernel `eth0`/`eth1` guests (`INSPECT_NET_IFACES=eth*`):** Debian 9+/12 kernels rename `eth0 -> ens18` unless GRUB passes `net.ifnames=0 biosdevname=0`. `install_grub_on_mnt()` auto-injects `net.ifnames=0 biosdevname=0` into `/etc/default/grub` and `/boot/grub/grub.cfg`.
 - **Modern ext4 (`orphan_file`) on Debian 9 Ganeti hosts:** If LVM snapshot mount fails on Debian 9 (`r1u28`/`r1u30`/`r1u32`), `phase_pass1` runs read-only inspection on the Proxmox ZVOL (kernel `6.8`). If both fail on a Linux guest, the script aborts (`die`) rather than proceeding blindly.
-- **Already-partitioned host-kernel VMs (`partitioned:dos` + `kernel_path` set):** Uses `grub-only`, never `partition-and-grub`.
+- **Already-partitioned host-kernel VMs (`partitioned:dos` + `kernel_path` set):** Uses `grub-only`, never `partition-and-grub`. `lv-insert-part.sh` only reports `partitioned:*` when `${LOOP_DEV}p1` actually exists (ignoring stray `0x55aa` boot signatures on raw ext4).
+- **Debian 8 chroot GRUB missing `part_msdos` (`odin.ffzg.hr`):** `install_grub_on_mnt()` auto-falls back to Proxmox host `grub-install.real` (GRUB 2.06) when guest chroot `grub-install`/`update-grub` fails to embed `part_msdos`.
+- **Corrupt inodes on legacy ext4 (`webmail2`):** Path-A `partition-and-grub` runs `e2fsck -f -y` on the disposable Proxmox ZFS clone (`migsrc`) before `rsync` (fatal on exit `>=4`), repairing corrupt inodes safely without touching the Ganeti source.
+- **Full (`>=95%`) source root filesystem (`static`):** Path-A `partition-and-grub` auto-expands the target ZVOL by `+3G` and runs `qm rescan` *after* destroying the `migsrc` clone so no dangling `unused0` disk breaks `pvesr`.
 - **`oscar` 1GbE LACP (`bond0`, `layer3+4`):** Auto-defaults to `--streams 1` (`~103 MiB/s` line rate vs `33 MiB/s` / 155k TCP retransmits at 4 streams).
 - **Pool discipline:** `infosl` (`200–299`) strictly for supporting infrastructure services; `library` (`300–399`) for library/Koha; `archive` (`400–499`) for `ADMIN_down`; `dept` (`500–599`) for departmental/application VMs (including `isvu-potvrde`, `faust`).

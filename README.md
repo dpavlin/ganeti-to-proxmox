@@ -13,12 +13,15 @@ This repository provides automated scripts and documentation for:
 
 | Script | Purpose | Execution Context |
 | :--- | :--- | :--- |
-| [`migrate-ganeti-to-pve.sh`](migrate-ganeti-to-pve.sh) | End-to-end 2-pass Ganeti &rarr; Proxmox VE VM migration orchestrator (4×-SSH sequential ZVOL push, Path-A GRUB, `pvesr`, rollback) | Workstation |
-| [`pve-place.py`](pve-place.py) | Usage-aware automatic Proxmox node/replica placement & VMID allocator (transient-excluded, LXC-aware, anti-affinity) | Workstation |
-| [`blocksync-zvol.py`](blocksync-zvol.py) | Zero-dependency Python 3.5+ pipelined 4-stripe sequential ZVOL streamer & 4-worker SHA-256 delta sync | Ganeti / PVE nodes |
+| [`migrate-ganeti-to-pve.sh`](migrate-ganeti-to-pve.sh) | End-to-end 2-pass Ganeti &rarr; Proxmox VE VM migration orchestrator (1x/4x-SSH ZVOL push, Path-A GRUB/e2fsck/auto-expand, PCI slot pinning, `pvesr`, rollback) | Workstation |
+| [`verify-migrated-vm.sh`](verify-migrated-vm.sh) | Strict fail-fast per-VM verifier (`testboot` console/VGA, ICMP `0%` loss, ARP MAC, `tap*i0 rx_packets > 0`, `pvesr`, zero split-brain) | Workstation |
+| [`verify-cluster-migration.sh`](verify-cluster-migration.sh) | Cluster-wide post-migration audit across Proxmox nodes, `pvesr`, and Ganeti rollback holds | Workstation |
+| [`pve-place.py`](pve-place.py) | Usage-aware automatic Proxmox node/replica placement & VMID allocator (`infosl`/`library`/`archive`/`dept`, LXC-aware, anti-affinity) | Workstation |
+| [`blocksync-zvol.py`](blocksync-zvol.py) | Zero-dependency Python 3.5+ pipelined 1- or 4-stripe sequential ZVOL streamer & 4-worker SHA-256 delta sync | Ganeti / PVE nodes |
 | [`inventory-migration.sh`](inventory-migration.sh) | Read-only Ganeti + Proxmox + LVM snapshot inventory collector (`remote/migration-inventory/`) | Workstation |
 | [`pve-zvol-snap-shell.sh`](pve-zvol-snap-shell.sh) | Proxmox ZFS-clone backup mount helper compatible with `zamd:/srv/zfs-tools/rsync-ganeti.sh` | `zamd` backup server |
-| [`test-migration-tools.sh`](test-migration-tools.sh) | Local automated regression test suite (`blocksync-zvol.py`, `pve-place.py`, script syntax) | Workstation |
+| [`safeq-cashdesk-logout.py`](safeq-cashdesk-logout.py) | SafeQ 6 web UI helper to inspect/logout stuck cashdesk (`blagajna`) sessions (`--list`, `--logout`, `.git/safeq` fallback) | Workstation |
+| [`test-migration-tools.sh`](test-migration-tools.sh) | Local automated regression test suite (`blocksync-zvol.py`, `pve-place.py`, `safeq-cashdesk-logout.py`, script syntax) | Workstation |
 | [`migrate-to-kernel.sh`](migrate-to-kernel.sh) | End-to-end Ganeti VM migration orchestrator from host kernel to internal kernel | Cluster master / Workstation |
 | [`lv-insert-part.sh`](file:///home/dpavlin/ganeti/lv-insert-part.sh) | Injects MBR partition table into unpartitioned ext4 logical volumes at a 1 MiB offset | Ganeti Primary Node (LVM LV host) |
 | [`test-ovpn-services.sh`](file:///home/dpavlin/ganeti/test-ovpn-services.sh) | 32-point non-destructive test suite verifying OpenVPN services, networking, NAT, and backends | Target instance or Workstation |
@@ -147,8 +150,10 @@ For full architecture, VLAN rules (`br0002 -> tag=1`), Path-A GRUB handling, rol
 
 ## Documentation Index
 
+- [`AGENTS.md`](AGENTS.md): Mandatory operator & agent steering rules (1-VM fail-fast workflow, isolated `testboot`, strict verification gates, auto-handled platform traps).
+- [`OSCAR-TO-PROXMOX-PLAN.md`](OSCAR-TO-PROXMOX-PLAN.md): Active `oscar.gnt.ffzg.hr` &rarr; `proxmox-cluster` migration plan, live execution tracker (Waves 0–4), and `mudrac2` ZFS shrink runbook.
 - [`GANETI-TO-PROXMOX-GUIDE.md`](GANETI-TO-PROXMOX-GUIDE.md): Operational runbook and architecture reference for Ganeti &rarr; Proxmox VE evacuation and `zamd` rsync-to-ZFS backups.
-- [`GANETI-TO-PROXMOX-PLAN.md`](GANETI-TO-PROXMOX-PLAN.md): Approved migration plan, cluster inventory analysis, VMID/pool/tag conventions, placement model, and 5-wave roadmap.
+- [`GANETI-TO-PROXMOX-PLAN.md`](GANETI-TO-PROXMOX-PLAN.md): Completed `libng` migration plan, cluster inventory analysis, VMID/pool/tag conventions, placement model, and 5-wave roadmap.
 - [`GANETI-KERNEL-MIGRATION.md`](GANETI-KERNEL-MIGRATION.md): Deep-dive technical guide for partition insertion, DRBD unbinding/rebinding, and GRUB setup.
 - [`OVPN-UPGRADE-GUIDE.md`](OVPN-UPGRADE-GUIDE.md): Staged distribution upgrade procedures, repository configurations, Perl/LDAP authentication changes, and disk space management.
 - [`DOT1X-UPGRADE-PLAN.md`](DOT1X-UPGRADE-PLAN.md): Edge 802.1X RADIUS operational guide, maintenance constraints, and staged upgrade roadmap.
