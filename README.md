@@ -19,7 +19,8 @@ This repository provides automated scripts and documentation for:
 | [`pve-place.py`](pve-place.py) | Usage-aware automatic Proxmox node/replica placement & VMID allocator (`infosl`/`library`/`archive`/`dept`, LXC-aware, anti-affinity) | Workstation |
 | [`blocksync-zvol.py`](blocksync-zvol.py) | Zero-dependency Python 3.5+ pipelined 1- or 4-stripe sequential ZVOL streamer & 4-worker SHA-256 delta sync | Ganeti / PVE nodes |
 | [`inventory-migration.sh`](inventory-migration.sh) | Read-only Ganeti + Proxmox + LVM snapshot inventory collector (`remote/migration-inventory/`) | Workstation |
-| [`pve-zvol-snap-shell.sh`](pve-zvol-snap-shell.sh) | Proxmox ZFS-clone backup mount helper compatible with `zamd:/srv/zfs-tools/rsync-ganeti.sh` | `zamd` backup server |
+| [`pve-zvol-snap-shell.sh`](pve-zvol-snap-shell.sh) | Proxmox ZFS-clone backup mount helper compatible with `zamd:/srv/zfs-tools/rsync-ganeti.sh` (Linux VMs) | `zamd` backup server |
+| [`pve-zvol-zfs-backup.sh`](pve-zvol-zfs-backup.sh) | Pure ZFS-native incremental ZVOL backup (`pvesh` dynamic node lookup + `@zamd-YYYY-MM-DD` + `zfs send -c -i` -> `zamd/pve-zvol/*`, Windows VMs) | `zamd` backup server |
 | [`safeq-cashdesk-logout.py`](safeq-cashdesk-logout.py) | SafeQ 6 web UI helper to inspect/logout stuck cashdesk (`blagajna`) sessions (`--list`, `--logout`, `.git/safeq` fallback) | Workstation |
 | [`test-migration-tools.sh`](test-migration-tools.sh) | Local automated regression test suite (`blocksync-zvol.py`, `pve-place.py`, `safeq-cashdesk-logout.py`, script syntax) | Workstation |
 | [`migrate-to-kernel.sh`](migrate-to-kernel.sh) | End-to-end Ganeti VM migration orchestrator from host kernel to internal kernel | Cluster master / Workstation |
