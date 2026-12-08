@@ -77,14 +77,14 @@ Options:
                           cutover        Shutdown Ganeti VM -> delta sync -> SHA-256 verify -> start PVE + pvesr
                           rollback       Stop PVE VM (link_down=1) and restart untouched Ganeti VM
   --dry-run             Shorthand for --phase dry-run (strictly read-only)
-  --init-pve            Create PVE pools (infosl, library, research, archive) and tag colors
+  --init-pve            Create PVE pools (infosl, library, research, archive, dept) and tag colors
   --ganeti <host>       Ganeti master node (default: $GANETI_MASTER)
   --pve <host>          Proxmox cluster entry node for API queries (default: $PVE_API_HOST)
   --storage <name>      Target PVE ZFS storage name (default: $STORAGE)
   --vmid <id>           Override auto-allocated VMID
   --node <pve_node>     Override auto-placed primary PVE node
   --replica <pve_node>  Override auto-placed pvesr replica node ('none' to disable)
-  --pool <pool>         Override auto-selected PVE pool (infosl|library|research|archive)
+  --pool <pool>         Override auto-selected PVE pool (infosl|library|research|archive|dept)
   --cpu <type>          Override QEMU CPU type (default: kvm64)
   --snap-size <size>    Ganeti LVM COW snapshot size for Pass 1 (default: $SNAP_SIZE)
   --streams <N>         Parallel SSH streams with strict sequential ZVOL write (default: $STREAMS)
@@ -149,7 +149,8 @@ init_pve_cluster() {
         "infosl:Core IT & infosl-managed infrastructure VMs (migrated from Ganeti)" \
         "library:Library, Koha, vbz, rot13.org VMs (migrated from Ganeti)" \
         "research:Departmental & faculty user-owned VMs (migrated from Ganeti)" \
-        "archive:Stopped / legacy archival VMs (Ganeti ADMIN_down holds)"; do
+        "archive:Stopped / legacy archival VMs (Ganeti ADMIN_down holds)" \
+        "dept:Departmental & application VMs (migrated from oscar Ganeti)"; do
         pool="${entry%%:*}"
         comment="${entry#*:}"
         if [[ " $existing_pools " == *" $pool "* ]]; then
@@ -263,10 +264,27 @@ if os_family == "windows":
         ostype = "win10"
 
 # Pool classification
+OSCAR_INFOSL = {
+    "syslog", "ovpn.ffzg.hr", "influx", "smokeping.dhcp.ffzg.hr",
+    "webmail2", "mudrac2", "ws2", "ws3", "mu", "static", "inf",
+    "k-kopirke", "bbbstat",
+}
+OSCAR_LIBRARY = {"koha.ffzg.hr"}
+OSCAR_DEPT = {
+    "a1.ffzg.unizg.hr", "a2-on-ssd", "caponeu", "erjecnik",
+    "exppsi.dhcp.ffzg.hr", "faust", "hra1-backup", "isvu-potvrde",
+    "kappa.ffzg.hr", "kineziologija", "limesurvey", "odin.ffzg.hr",
+    "omp.dhcp.ffzg.hr", "praksa", "psi", "scalestat", "seedsproject",
+    "vsefer.dhcp.ffzg.hr", "zzl", "zzltest",
+}
 if status != "running":
     pool = "archive"
-elif "ganetimgr:group:infosl" in tags:
+elif row[0] in OSCAR_INFOSL or "ganetimgr:group:infosl" in tags:
     pool = "infosl"
+elif row[0] in OSCAR_LIBRARY:
+    pool = "library"
+elif row[0] in OSCAR_DEPT:
+    pool = "dept"
 elif "ganetimgr:user:dpavlin" in tags:
     pool = "library"
 else:

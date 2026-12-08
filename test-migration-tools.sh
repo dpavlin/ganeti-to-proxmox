@@ -200,7 +200,17 @@ for pin in ("r1u34", "r1u36", "r1u38"):
     assert kv["PLACE_PRIMARY"] == pin, "pin-primary mismatch: {}".format(kv)
     assert kv["PLACE_REPLICA"] and kv["PLACE_REPLICA"] != pin, "Invalid replica for pinned {}: {}".format(pin, kv)
 
-print("pve-place.py: 37 VMs, VMID ranges, anti-affinity, pin-primary, ZFS spread={:.1%} OK".format(spread))
+# Verify dept pool allocates in 500-599 range
+dout = subprocess.check_output([
+    "python3", PLACE, "--resources", RES, "--vm", "faust",
+    "--vcpus", "8", "--ram-mb", "12288", "--disk-mb", "138240",
+    "--pool", "dept"
+]).decode("utf-8")
+dkv = dict(line.split("=", 1) for line in dout.splitlines() if "=" in line)
+assert 500 <= int(dkv["PLACE_VMID"]) <= 599, "dept VMID out of 500-599 range: {}".format(dkv)
+assert dkv["PLACE_POOL"] == "dept" and dkv["PLACE_PRIMARY"] != dkv["PLACE_REPLICA"], dkv
+
+print("pve-place.py: 37 VMs, VMID ranges, anti-affinity, pin-primary, dept 500-599, ZFS spread={:.1%} OK".format(spread))
 PY
     then
         ok "pve-place.py placement, VMID & anti-affinity invariants"

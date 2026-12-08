@@ -14,6 +14,7 @@ Balances migrated Ganeti VMs across online PVE nodes while:
        200-299: Core infra (infosl pool)
        300-399: Library / Research services (zemlja.ffzg.hr = 301)
        400-499: Archived / ADMIN_down holds
+       500-599: Departmental / application VMs (dept pool)
 """
 
 import argparse
@@ -33,6 +34,14 @@ ANTI_AFFINITY = {
     "black.ffzg.hr": "core-ops",
     "xle.ffzg.hr": "core-ops",
     "mx01.ffzg.hr": "core-ops",
+    "ws2": "web-ws",
+    "ws3": "web-ws",
+    "koha.ffzg.hr": "koha",
+    "koha-dev.rot13.org": "koha",
+    "mudrac2": "mail",
+    "webmail2": "mail",
+    "zzl": "zzl",
+    "zzltest": "zzl",
 }
 
 PINNED_VMIDS = {
@@ -44,6 +53,7 @@ VMID_RANGES = {
     "library": (300, 399),
     "research": (300, 399),
     "archive": (400, 499),
+    "dept": (500, 599),
 }
 
 
