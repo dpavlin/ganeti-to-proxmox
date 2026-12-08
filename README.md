@@ -1,9 +1,11 @@
 # Ganeti VM Kernel Migration, Proxmox Evacuation & Distribution Upgrade Tooling
 
 This repository provides automated scripts and documentation for:
-1. Migrating Ganeti KVM instances (`libng`) to Proxmox VE (`proxmox-cluster`) with minimized downtime, automatic cluster balancing, and continuous `zamd` rsync-to-ZFS backups.
+1. Migrating Ganeti KVM instances (`libng` / `oscar`) to Proxmox VE (`proxmox-cluster`) with minimized downtime, automatic cluster balancing, mandatory isolated `testboot`, strict fail-fast verification, and continuous `zamd` rsync-to-ZFS backups.
 2. Migrating Ganeti KVM instances from legacy host-provided kernels to self-contained internal kernels with GRUB bootloaders.
 3. Executing verified multi-stage Debian distribution upgrades.
+
+> **Operator & Agent Steering Rules:** See [`AGENTS.md`](AGENTS.md) and [`OSCAR-TO-PROXMOX-PLAN.md`](OSCAR-TO-PROXMOX-PLAN.md) for the mandatory one-VM-at-a-time, fail-fast (`set -euo pipefail`, no `|| true`), isolated-`testboot` + console verification workflow.
 
 ---
 
