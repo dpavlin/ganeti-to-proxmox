@@ -118,7 +118,13 @@ if [[ -z "$GUEST_IP" && -n "$INSPECT_NET_IP" && "$INSPECT_NET_IP" != "unknown" ]
     GUEST_IP="$INSPECT_NET_IP"
 fi
 if [[ -z "$GUEST_IP" ]]; then
-    GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@${VLAN1_PROBE}" "getent ahostsv4 '${INSTANCE}' 2>/dev/null | awk '{print \$1; exit}'" 2>/dev/null || true)"
+    for cand in "${INSTANCE}" "${INSTANCE}.ffzg.hr" "${INSTANCE}.dhcp.ffzg.hr"; do
+        GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@${VLAN1_PROBE}" "getent ahostsv4 '${cand}' 2>/dev/null | awk '{print \$1; exit}'" 2>/dev/null || true)"
+        [[ -n "$GUEST_IP" ]] && break
+    done
+fi
+if [[ -z "$GUEST_IP" && -n "$PRIMARY_MAC" ]]; then
+    GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@${VLAN1_PROBE}" "ip -4 neigh show | awk 'tolower(\$5)==\"${PRIMARY_MAC}\" {print \$1; exit}'" 2>/dev/null || true)"
 fi
 
 # Select probe host by VLAN / subnet
@@ -194,13 +200,13 @@ if [[ "$MODE" == "before" ]]; then
         ok "Interface name uses eth* (${INSPECT_NET_IFACES})"
     fi
 
-    if grep -q "0% packet loss" "$OUT"; then
+    if grep -qE '(^|[^0-9])0% packet loss' "$OUT"; then
         ok "ICMP reachable at ${GUEST_IP}"
     else
         warn "ICMP packet loss or unreachable at ${GUEST_IP:-unknown}"
     fi
 
-    if [[ -n "$PRIMARY_MAC" ]] && grep -qi "$PRIMARY_MAC" "$OUT"; then
+    if [[ -n "$PRIMARY_MAC" ]] && awk '/^--- ARP ---/{f=1;next}/^---/{f=0}f' "$OUT" | grep -qi "$PRIMARY_MAC"; then
         ok "ARP MAC matches Ganeti (${PRIMARY_MAC})"
     elif [[ -n "$PRIMARY_MAC" ]]; then
         warn "Expected MAC ${PRIMARY_MAC} not observed in ARP table"
@@ -249,7 +255,7 @@ if [[ "$MODE" == "after" ]]; then
 
     # 1. ICMP reachability
     if [[ -n "$GUEST_IP" ]]; then
-        if grep -q "0% packet loss" "$OUT"; then
+        if grep -qE '(^|[^0-9])0% packet loss' "$OUT"; then
             ok "ICMP reachable at ${GUEST_IP} (0% loss)"
         else
             bad "ICMP check failed for ${GUEST_IP}"
@@ -258,12 +264,14 @@ if [[ "$MODE" == "after" ]]; then
         warn "No guest IP resolved for ICMP check"
     fi
 
-    # 2. ARP MAC verification
+    # 2. ARP MAC verification (only inspect the --- ARP --- section, never EXPECTED_MAC header)
     if [[ -n "$PRIMARY_MAC" ]]; then
-        if grep -qi "$PRIMARY_MAC" "$OUT"; then
+        if awk '/^--- ARP ---/{f=1;next}/^---/{f=0}f' "$OUT" | grep -qi "$PRIMARY_MAC"; then
             ok "ARP MAC matches Ganeti (${PRIMARY_MAC})"
+        elif [[ -n "$GUEST_IP" ]]; then
+            bad "ARP MAC mismatch or FAILED (expected ${PRIMARY_MAC})"
         else
-            bad "ARP MAC mismatch (expected ${PRIMARY_MAC})"
+            warn "ARP MAC check skipped (no guest IP resolved)"
         fi
     fi
 
@@ -279,15 +287,22 @@ if [[ "$MODE" == "after" ]]; then
         fi
     fi
 
-    # 4. PVE VM running + ZFS usage + pvesr replication
+    # 4. PVE VM running + tap RX packets + ZFS usage + pvesr replication
     pve_chk="$("$KSSH" "${SSH_OPTS[@]}" "root@${TARGET_NODE}" \
-        "qm status '${TARGET_VMID}'; echo '--- ZFS ---'; zfs list -H -o name,used,refer,volsize,compressratio -r zfs | grep 'vm-${TARGET_VMID}-'; echo '--- PVESR ---'; $([[ "$RUN_PVESR" == true ]] && echo "pvesr run --id '${TARGET_VMID}-0' || true;") pvesr status | grep -E '^JobID|^${TARGET_VMID}-0 ' || true")"
+        "qm status '${TARGET_VMID}'; echo '--- TAP ---'; for t in /sys/class/net/tap${TARGET_VMID}i*; do [ -e \"\$t\" ] && echo \"\$(basename \"\$t\") rx=\$(cat \"\$t/statistics/rx_packets\") tx=\$(cat \"\$t/statistics/tx_packets\")\"; done; echo '--- ZFS ---'; zfs list -H -o name,used,refer,volsize,compressratio -r zfs | grep 'vm-${TARGET_VMID}-'; echo '--- PVESR ---'; $([[ "$RUN_PVESR" == true ]] && echo "pvesr run --id '${TARGET_VMID}-0' || true;") pvesr status | grep -E '^JobID|^${TARGET_VMID}-0 ' || true")"
     printf '\n=== PVE HOST CHECK (%s) ===\n%s\n' "$TARGET_NODE" "$pve_chk" | tee -a "$OUT"
 
     if printf '%s\n' "$pve_chk" | grep -q '^status: running'; then
         ok "PVE VMID ${TARGET_VMID} is running on ${TARGET_NODE}"
     else
         bad "PVE VMID ${TARGET_VMID} is NOT running on ${TARGET_NODE}"
+    fi
+
+    tap0_rx="$(printf '%s\n' "$pve_chk" | awk '/^tap[0-9]+i0 /{sub(/^rx=/,"",$2); print $2; exit}')"
+    if [[ -n "$tap0_rx" && "$tap0_rx" -gt 0 ]]; then
+        ok "Guest NIC tap${TARGET_VMID}i0 active (rx_packets=${tap0_rx})"
+    elif [[ -n "$tap0_rx" ]]; then
+        bad "Guest NIC tap${TARGET_VMID}i0 sent 0 packets (check ens5/PCI slot or guest network!)"
     fi
 
     if printf '%s\n' "$pve_chk" | grep -qE "^${TARGET_VMID}-0[[:space:]].*[[:space:]]0[[:space:]]+OK"; then

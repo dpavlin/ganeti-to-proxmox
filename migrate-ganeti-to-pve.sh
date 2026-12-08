@@ -1085,6 +1085,52 @@ phase_pass1() {
 
     ssh_run "$TARGET_NODE" "qm set '${TARGET_VMID}' --boot 'order=virtio0'"
 
+    # Fallback inspection on PVE ZVOL (kernel 6.8 supports modern ext4 features like orphan_file
+    # that older Debian 9 Ganeti nodes cannot mount) -> catches ens5/ens6 before testboot/cutover
+    if [[ "$GNT_OS_FAMILY" == "linux" && "$INSPECT_OS_PRETTY" == "unknown" ]]; then
+        log "INFO" "Ganeti snapshot inspect unavailable; running read-only fallback inspect on ${TARGET_NODE}:/dev/zvol/${STORAGE}/vm-${TARGET_VMID}-disk-0..."
+        local pve_insp=""
+        pve_insp="$(ssh_run "$TARGET_NODE" "bash -se" <<EOF || true
+set -euo pipefail
+dev="/dev/zvol/${STORAGE}/vm-${TARGET_VMID}-disk-0"
+part="\${dev}-part1"
+[ -b "\$part" ] || part="\$dev"
+mnt="\$(mktemp -d /tmp/pve-insp-${TARGET_VMID}.XXXXXX)"
+cleanup() { umount "\$mnt" 2>/dev/null || true; rmdir "\$mnt" 2>/dev/null || true; }
+trap cleanup EXIT
+if mount -o ro,noload "\$part" "\$mnt" 2>/dev/null || mount -o ro "\$part" "\$mnt" 2>/dev/null; then
+    os_p="\$(awk -F= '/^PRETTY_NAME=/{gsub(/\"/,\"\",\$2); print \$2; exit}' "\$mnt/etc/os-release" 2>/dev/null || echo unknown)"
+    ifaces="\$(grep -hE '^\s*(auto|allow-hotplug|iface)\s+(eth|ens|enp)[0-9]+' "\$mnt/etc/network/interfaces" "\$mnt/etc/network/interfaces.d/"* 2>/dev/null | awk '{print \$2}' | grep -E '^(eth|ens|enp)[0-9]+$' | awk '!seen[\$0]++' | paste -sd, - || true)"
+    ip4="\$(grep -hE '^\s*address\s+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "\$mnt/etc/network/interfaces" "\$mnt/etc/network/interfaces.d/"* 2>/dev/null | awk '{split(\$2,a,\"/\"); print a[1]; exit}' || true)"
+    printf 'INSPECT_OS_PRETTY=%s\nINSPECT_NET_IFACES=%s\nINSPECT_NET_IP=%s\n' "\${os_p:-unknown}" "\${ifaces:-}" "\${ip4:-unknown}"
+fi
+EOF
+)"
+        if [[ -n "$pve_insp" ]]; then
+            printf '%s\n' "$pve_insp" > "${WORK_DIR}/lvm-inspect-disk0.txt"
+            while IFS='=' read -r k v; do
+                case "$k" in
+                    INSPECT_OS_PRETTY|INSPECT_NET_IFACES) printf -v "$k" '%s' "$v" ;;
+                esac
+            done <<< "$pve_insp"
+            if [[ -z "$PVE_NET_PCI_ARGS" && -n "$INSPECT_NET_IFACES" ]]; then
+                local _ens_slots=() _tok _slot _nidx=0
+                IFS=',' read -ra _if_list <<< "$INSPECT_NET_IFACES"
+                for _tok in "${_if_list[@]}"; do
+                    [[ "$_tok" =~ ^ens([4-9])$ ]] && _ens_slots+=( "${BASH_REMATCH[1]}" )
+                done
+                if [[ "${#_ens_slots[@]}" -gt 0 ]]; then
+                    for _slot in "${_ens_slots[@]}"; do
+                        PVE_NET_PCI_ARGS+="${PVE_NET_PCI_ARGS:+ }-set device.net${_nidx}.addr=0x$(printf '%x' "$_slot")"
+                        _nidx=$((_nidx + 1))
+                    done
+                    log "INFO" "Fallback inspect detected (${INSPECT_NET_IFACES}); applying PVE PCI args: ${PVE_NET_PCI_ARGS}"
+                    ssh_run "$TARGET_NODE" "qm set '${TARGET_VMID}' --args '${PVE_NET_PCI_ARGS}'"
+                fi
+            fi
+        fi
+    fi
+
     if [[ "$NEED_PATH_A" == "true" ]]; then
         run_path_a_on_zvol
     fi
