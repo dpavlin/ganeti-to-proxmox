@@ -23,15 +23,13 @@ Built and battle-tested migrating **72 production VMs** across two Ganeti cluste
 
 ## Migration Pipeline
 
-```mermaid
-flowchart TD
-    A["Step 1: Inspect - Ganeti metadata and read-only LVM snapshot"]
-    B["Step 2: Pass 1 - Live sparse ZVOL copy via blocksync-zvol"]
-    C["Step 3: Isolated testboot - All NICs disconnected + console check"]
-    D["Step 4: Cutover - Ganeti shutdown, 4 MiB SHA-256 delta, PVE start"]
-    E["Step 5: Strict verify - ICMP, ARP MAC, tap RX, pvesr OK, Ganeti down"]
-    A --> B --> C --> D --> E
-```
+| Step | Phase | Downtime | What Happens |
+| :---: | :--- | :---: | :--- |
+| **1** | **Inspect** (`--dry-run`) | `0` | Reads Ganeti metadata + non-destructive read-only LVM snapshot inspection |
+| **2** | **Pass 1** (`--phase pass1`) | `0` | Streams live LVM snapshot via `blocksync-zvol.py` -> sparse Proxmox ZVOL + `@pass1` (+ Path-A GRUB/MBR if host-kernel) |
+| **3** | **Isolated Testboot** (`--phase testboot`) | `0` | Boots target VM with **all NICs `link_down=1`**, verifies `ttyS0` / VGA `0xb8000` console, rolls back to `@pass1` |
+| **4** | **Cutover** (`--phase cutover`) | `~30s–5m` | Shuts down Ganeti VM (`ADMIN_down`), syncs 4 MiB SHA-256 delta + Merkle check, starts Proxmox VM, enables `pvesr` |
+| **5** | **Strict Verify** (`verify-migrated-vm.sh`) | `0` | Enforces `FAIL=0` across 6 gates: ICMP `0%` loss, ARP MAC match, `tap*i0` RX `>0`, `pvesr` `OK`, Ganeti `ADMIN_down` |
 
 ---
 
