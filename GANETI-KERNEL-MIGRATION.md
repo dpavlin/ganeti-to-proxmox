@@ -132,7 +132,7 @@ gnt-instance start "$INSTANCE"
 ```
 
 #### 5. Install Kernel & GRUB Inside the Instance
-Connect to the instance via SSH (`kssh root@ovpn`):
+Connect to the instance via SSH (`ssh root@<instance>`):
 ```bash
 # Ensure root is mounted read-write
 mount -o remount,rw /
@@ -194,7 +194,7 @@ gnt-instance info "$INSTANCE" | grep -E 'drbd|in sync'
    ```
 
 2. **Shell Arithmetic Expansion over SSH**:
-   When invoking commands through wrappers like `/home/dpavlin/bin/kssh`, unquoted `$(( 2048 * 512 ))` causes the shell to expand `*` against current directory filenames. Always precompute constant offsets (`1048576`) or pass scripts via `sh << 'EOF'` blocks.
+   When invoking commands through SSH wrapper scripts (e.g. `kssh`), unquoted `$(( 2048 * 512 ))` causes the shell to expand `*` against current directory filenames. Always precompute constant offsets (`1048576`) or pass scripts via `sh << 'EOF'` blocks.
 
 3. **Disk Space Headroom on Small Disks (5.0 GB)**:
    Do not grow the disk unless authorized. On instances with 5.0 GB virtual disks, prune legacy kernel packages (`linux-image-3.16*`, `linux-image-4.9*`, `linux-image-4.19*`, `linux-image-5.10*`) and clean package caches (`apt-get clean`) after each upgrade step to retain &gt;2.5 GB free.

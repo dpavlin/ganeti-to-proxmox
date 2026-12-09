@@ -1,161 +1,112 @@
-# Ganeti VM Kernel Migration, Proxmox Evacuation & Distribution Upgrade Tooling
+# ganeti-to-proxmox
 
-This repository provides automated scripts and documentation for:
-1. Migrating Ganeti KVM instances (`libng` / `oscar`) to Proxmox VE (`proxmox-cluster`) with minimized downtime, automatic cluster balancing, mandatory isolated `testboot`, strict fail-fast verification, and continuous `zamd` rsync-to-ZFS backups.
-2. Migrating Ganeti KVM instances from legacy host-provided kernels to self-contained internal kernels with GRUB bootloaders.
-3. Executing verified multi-stage Debian distribution upgrades.
+Low-downtime **Ganeti (KVM + LVM/DRBD) to Proxmox VE (local ZFS + `pvesr`)** migration toolkit and agentless OpenZFS backup helpers.
 
-> **Operator & Agent Steering Rules:** See [`AGENTS.md`](AGENTS.md) and [`OSCAR-TO-PROXMOX-PLAN.md`](OSCAR-TO-PROXMOX-PLAN.md) for the mandatory one-VM-at-a-time, fail-fast (`set -euo pipefail`, no `|| true`), isolated-`testboot` + console verification workflow.
+Built and battle-tested migrating **72 production VMs** across two Ganeti clusters (Debian 5–13, Ubuntu, Windows Server 2003/2012 R2 & Windows 7, unpartitioned host-kernel guests, 19-NIC routers, and a 1.5 TB nested-ZFS mail server) at the Faculty of Humanities and Social Sciences, University of Zagreb (**FFZG**). Continues the open-source FFZG Ganeti/ZFS lineage alongside [`ffzg/zfs-tools`](https://github.com/ffzg/zfs-tools), [`ffzg/gnt-info`](https://github.com/ffzg/gnt-info), and [`ffzg/ganeti-salt`](https://github.com/ffzg/ganeti-salt).
 
 ---
 
-## Tooling Inventory
+## Highlights
 
-| Script | Purpose | Execution Context |
-| :--- | :--- | :--- |
-| [`migrate-ganeti-to-pve.sh`](migrate-ganeti-to-pve.sh) | End-to-end 2-pass Ganeti &rarr; Proxmox VE VM migration orchestrator (1x/4x-SSH ZVOL push, Path-A GRUB/e2fsck/auto-expand, PCI slot pinning, `pvesr`, rollback) | Workstation |
-| [`verify-migrated-vm.sh`](verify-migrated-vm.sh) | Strict fail-fast per-VM verifier (`testboot` console/VGA, ICMP `0%` loss, ARP MAC, `tap*i0 rx_packets > 0`, `pvesr`, zero split-brain) | Workstation |
-| [`verify-cluster-migration.sh`](verify-cluster-migration.sh) | Cluster-wide post-migration audit across Proxmox nodes, `pvesr`, and Ganeti rollback holds | Workstation |
-| [`pve-place.py`](pve-place.py) | Usage-aware automatic Proxmox node/replica placement & VMID allocator (`infosl`/`library`/`archive`/`dept`, LXC-aware, anti-affinity) | Workstation |
-| [`blocksync-zvol.py`](blocksync-zvol.py) | Zero-dependency Python 3.5+ pipelined 1- or 4-stripe sequential ZVOL streamer & 4-worker SHA-256 delta sync | Ganeti / PVE nodes |
-| [`inventory-migration.sh`](inventory-migration.sh) | Read-only Ganeti + Proxmox + LVM snapshot inventory collector (`remote/migration-inventory/`) | Workstation |
-| [`pve-zvol-snap-shell.sh`](pve-zvol-snap-shell.sh) | Proxmox ZFS-clone backup mount helper compatible with `zamd:/srv/zfs-tools/rsync-ganeti.sh` (Linux VMs) | `zamd` backup server |
-| [`pve-zvol-zfs-backup.sh`](pve-zvol-zfs-backup.sh) | Pure ZFS-native incremental ZVOL backup (`pvesh` dynamic node lookup + `@zamd-YYYY-MM-DD` + `zfs send -c -i` -> `zamd/pve-zvol/*`, Windows VMs) | `zamd` backup server |
-| [`safeq-cashdesk-logout.py`](safeq-cashdesk-logout.py) | SafeQ 6 web UI helper to inspect/logout stuck cashdesk (`blagajna`) sessions (`--list`, `--logout`, `.git/safeq` fallback) | Workstation |
-| [`test-migration-tools.sh`](test-migration-tools.sh) | Local automated regression test suite (`blocksync-zvol.py`, `pve-place.py`, `safeq-cashdesk-logout.py`, script syntax) | Workstation |
-| [`migrate-to-kernel.sh`](migrate-to-kernel.sh) | End-to-end Ganeti VM migration orchestrator from host kernel to internal kernel | Cluster master / Workstation |
-| [`lv-insert-part.sh`](file:///home/dpavlin/ganeti/lv-insert-part.sh) | Injects MBR partition table into unpartitioned ext4 logical volumes at a 1 MiB offset | Ganeti Primary Node (LVM LV host) |
-| [`test-ovpn-services.sh`](file:///home/dpavlin/ganeti/test-ovpn-services.sh) | 32-point non-destructive test suite verifying OpenVPN services, networking, NAT, and backends | Target instance or Workstation |
-| [`upgrade-ovpn.sh`](file:///home/dpavlin/ganeti/upgrade-ovpn.sh) | Multi-stage Debian distribution upgrade (Debian 9 Stretch &rarr; 10 Buster &rarr; 11 Bullseye &rarr; 12 Bookworm &rarr; 13 Trixie) | Cluster master / Workstation |
-| [`test-dot1x-services.sh`](file:///home/dpavlin/ganeti/test-dot1x-services.sh) | 30-point diagnostic test suite verifying FreeRADIUS, edge network interfaces, and live proxy authentication | Target instance or Workstation |
-| [`upgrade-dot1x.sh`](file:///home/dpavlin/ganeti/upgrade-dot1x.sh) | 6-stage distribution upgrade orchestrator for `dot1x` (Wheezy 7 &rarr; Jessie 8 &rarr; Stretch 9 &rarr; Buster 10 &rarr; Bullseye 11 &rarr; Bookworm 12 &rarr; Trixie 13) | Cluster master / Workstation |
+- **Zero-dependency 2-pass sequential ZVOL transfer ([`blocksync-zvol.py`](blocksync-zvol.py)):**
+  - **Pass 1 (zero downtime):** Streams a read-only Ganeti LVM snapshot over 1–4 parallel SSH stripes into an in-order sequential ZVOL writer (`recv-sparse-multi`), skipping zero blocks and achieving **`271–302 MiB/s`** sustained over 10 GbE with zero ZFS metaslab fragmentation.
+  - **Pass 2 (cutover):** Multi-threaded 4 MiB SHA-256 delta sync transfers only dirty blocks after Ganeti shutdown, with end-to-end Merkle root verification.
+- **Offline Path-A conversion (host-kernel -> internal GRUB/MBR):** Converts Ganeti host-kernel (`kernel_path`) and unpartitioned raw-ext4 VMs directly on the Proxmox ZVOL copy — leaving the source Ganeti LV untouched as an instant rollback hold. Handles legacy ext4 flags, `e2fsck` repair on disposable clones, `+3G` auto-expand on full roots, `net.ifnames=0` injection, and Proxmox host GRUB 2.06 fallback for old Debian 5–8 guests.
+- **Usage-aware placement & anti-affinity ([`pve-place.py`](pve-place.py)):** Scores target nodes by real CPU/RAM/ZFS load (including `pvesr` replica footprints and unconstrained LXC cgroups), allocates deterministic VMID ranges per pool, and enforces 2/3-node anti-affinity groups.
+- **Isolated `testboot` + fail-fast verification ([`verify-migrated-vm.sh`](verify-migrated-vm.sh)):** Boots every VM on Proxmox with **`link_down=1`** on all NICs first, verifies guest OS boot on `ttyS0` / VGA `0xb8000` before cutover, then verifies ICMP `0%` loss, exact ARP MAC match, live `tap<vmid>i0` RX packets, `pvesr` `State=OK`, and Ganeti `ADMIN_down`.
+- **Agentless Proxmox -> OpenZFS backups (no PBS, no `syncoid`):**
+  - [`pve-zvol-snap-shell.sh`](pve-zvol-snap-shell.sh): Zero-copy ZFS clone mount helper for rsync-to-ZFS backups (drop-in companion to [`ffzg/zfs-tools`](https://github.com/ffzg/zfs-tools); handles MBR, GPT BIOS-boot/EFI, and raw disks).
+  - [`pve-zvol-zfs-backup.sh`](pve-zvol-zfs-backup.sh): Pure `zfs send -c [-i @common]` incremental ZVOL backup for Windows / non-ext4 guests that tracks live VM migrations across cluster nodes via `pvesh`.
+- **AI-assisted ops artifacts:** Includes [`AGENTS.md`](AGENTS.md) (one-VM-at-a-time, fail-fast operator steering rules) and a reusable Proxmox administration skill in [`.agents/skills/proxmox-admin/`](.agents/skills/proxmox-admin/SKILL.md).
 
 ---
 
-## Architectural Background
+## Migration Pipeline
 
-### 1. The Host Kernel Problem
-Historically, Ganeti KVM instances at FFZG were launched using host-provided kernels specified via hypervisor parameters:
-```bash
-kernel_path: /boot/vmlinuz-3.16.0-5-amd64
-initrd_path: /boot/initrd.img-3.16.0-5-amd64
-root_path: /dev/vda
+```mermaid
+flowchart LR
+    A["1. Inspect (--dry-run)<br/>Ganeti metadata + RO LVM snap"] --> B["2. Pass 1 (Zero Downtime)<br/>blocksync-zvol.py -> sparse ZVOL + @pass1"]
+    B --> C["3. Isolated Testboot<br/>All NICs link_down=1 + ttyS0/VGA check"]
+    C --> D["4. Cutover<br/>Ganeti shutdown -> 4 MiB SHA-256 delta -> PVE start"]
+    D --> E["5. Strict Verify (FAIL=0)<br/>ICMP 0% + ARP MAC + tap RX + pvesr OK + ADMIN_down"]
 ```
-In this configuration:
-- The VM disk (`/dev/vda`) contains a raw ext4 filesystem starting at byte 0, without a partition table (no MBR or GPT).
-- VMs cannot upgrade their own kernels, install out-of-tree kernel modules, or boot modern systemd kernels independently.
-- Updating cluster node kernels risks incompatibility with legacy guest userlands.
-
-### 2. The Partition Injection Solution
-Standard partition tools (`fdisk`, `parted`) cannot simply add an MBR partition to an existing filesystem starting at byte 0 without shifting or destroying filesystem structures. 
-
-The [`lv-insert-part.sh`](file:///home/dpavlin/ganeti/lv-insert-part.sh) script solves this by:
-1. Writing an MBR partition table with an entry starting at sector 2048 (1 MiB offset) spanning the remaining disk space.
-2. Preserving the exact filesystem UUID and volume label.
-3. Invoking `mkfs.ext4 -S -E offset=1048576 -U <UUID> -L <LABEL> <DEV>` to rewrite ext4 superblocks and group descriptor tables at the 1 MiB offset, without zeroing data blocks or inode tables.
-4. Updating guest `/etc/fstab` to reference `/dev/vda1` (or filesystem UUID).
-5. Installing `grub-pc` into the 1 MiB MBR gap.
 
 ---
 
-## Quick Start Workflows
+## Quick Start
 
-### A. Migrating a Ganeti VM to Internal Kernel
+1. **Run the local test suite (no cluster required):**
+   ```bash
+   ./test-migration-tools.sh
+   ```
 
-```bash
-# Non-destructive dry-run: inspects live VM via temporary read-only LVM snapshot
-# (no VM downtime, no guest SSH needed; checks packages, GRUB, fstab, QEMU cpu_type, serial_speed)
-./migrate-to-kernel.sh <instance-name> --dry-run
+2. **Configure environment for your clusters** (see [`examples/cluster.env.example`](examples/cluster.env.example) and [`examples/placement-config.example.json`](examples/placement-config.example.json)):
+   ```bash
+   cp examples/cluster.env.example cluster.env
+   # edit GANETI_MASTER, PVE_API_HOST, PVE_NODES, PVE_PLACE_CONFIG, etc.
+   source cluster.env
+   ```
 
-# Standard migration (with root SSH access to the VM)
-./migrate-to-kernel.sh <instance-name>
+3. **One-time Proxmox pool setup & read-only inventory:**
+   ```bash
+   ./migrate-ganeti-to-pve.sh --init-pve --pve "$PVE_API_HOST"
+   ./inventory-migration.sh --ganeti "$GANETI_MASTER" --pve "$PVE_API_HOST"
+   ```
 
-# Offline chroot migration (NO account/SSH on target VM required;
-# requires grub-pc, grub-pc-bin, and linux-image-* already installed in guest)
-./migrate-to-kernel.sh <instance-name> --chroot
-```
+4. **Migrate a VM (one VM at a time, fail-fast):**
+   ```bash
+   set -euo pipefail
+   VM="app.example.org"
 
-Low-level primary-node script ([`lv-insert-part.sh`](file:///home/dpavlin/ganeti/lv-insert-part.sh)) flags:
-- `--dry-run [--snap-size 2G]`: read-only LVM snapshot inspection of the target LV.
-- `--install-grub`: after partitioning, attaches LV via `losetup -P`, runs `grub-install --target=i386-pc` and `update-grub` inside chroot, and verifies `core.img` + `insmod part_msdos`.
-- `--grub-only`: runs chroot GRUB installation only on an already-partitioned LV.
+   # 1. Non-destructive inspect
+   ./migrate-ganeti-to-pve.sh "$VM" --ganeti "$GANETI_MASTER" --pve "$PVE_API_HOST" --dry-run
 
-For manual step-by-step instructions or troubleshooting, refer to [`GANETI-KERNEL-MIGRATION.md`](file:///home/dpavlin/ganeti/GANETI-KERNEL-MIGRATION.md).
+   # 2. Pass 1 (live LVM snapshot -> sparse PVE ZVOL, zero downtime)
+   ./migrate-ganeti-to-pve.sh "$VM" --ganeti "$GANETI_MASTER" --pve "$PVE_API_HOST" --phase pass1 --skip-inspect
 
-### B. Running the Diagnostic Test Suite
+   # 3. Isolated testboot (all NICs link_down=1)
+   ./migrate-ganeti-to-pve.sh "$VM" --ganeti "$GANETI_MASTER" --pve "$PVE_API_HOST" --phase testboot --skip-inspect
+   sleep 25
+   ./verify-migrated-vm.sh "$VM" --ganeti "$GANETI_MASTER" --mode testboot
+   ./migrate-ganeti-to-pve.sh "$VM" --ganeti "$GANETI_MASTER" --pve "$PVE_API_HOST" --phase testboot-clean --skip-inspect
 
-The test suite checks 32 distinct system components across 9 diagnostic categories:
+   # 4. Cutover (Ganeti shutdown -> delta sync -> PVE start + pvesr)
+   ./migrate-ganeti-to-pve.sh "$VM" --ganeti "$GANETI_MASTER" --pve "$PVE_API_HOST" --phase cutover --skip-inspect
 
-```bash
-# Run tests directly on the instance:
-./test-ovpn-services.sh
-
-# Or run remotely over SSH:
-./test-ovpn-services.sh ovpn
-```
-
-Verification categories:
-1. **Systemd Services**: `openvpn@*`, `openvpn2influx`, `nginx`, `netfilter-persistent`, `ssh`
-2. **Network Interfaces**: `tun0` (LDAP), `tun1` (Guest), `eth0` (Primary), `eth0:0`/`eth0:1` (SNAT pools), `eth2` (Internal)
-3. **Listening Sockets**: UDP 11941, UDP 11943, TCP 80, TCP 443
-4. **Kernel Routing**: `net.ipv4.ip_forward = 1`
-5. **IPTables & NAT**: Forwarding rules and SNAT mappings
-6. **Backend Connectivity**: LDAPS (`ldap.ffzg.hr:636`), InfluxDB (`influx.ffzg.hr:8086`), ICMP default gateway
-7. **Nginx Web Profiles**: HTTPS client `.ovpn` configuration downloads
-8. **Authentication Modules**: `openvpn-auth-ldap.so`, `openvpn-auth-file.pl`, `Apache::Htpasswd` execution
-9. **Active Sessions**: Connection counts and log parsing
-
-### C. Upgrading Debian Distributions
-
-To upgrade an instance across Debian releases while maintaining disk headroom (e.g., 5.0 GB disk constraint):
-
-```bash
-# Run full staged upgrade (Stretch -> Buster -> Bullseye -> Bookworm -> Trixie):
-./upgrade-ovpn.sh all
-
-# Or run individual stages sequentially:
-./upgrade-ovpn.sh 1    # Stretch (9) -> Buster (10)
-./upgrade-ovpn.sh 2    # Buster (10) -> Bullseye (11)
-./upgrade-ovpn.sh 3    # Bullseye (11) -> Bookworm (12)
-./upgrade-ovpn.sh 4    # Bookworm (12) -> Trixie (13)
-```
-
-Each stage automatically runs `./test-ovpn-services.sh` after rebooting into the new kernel before progressing.
-
-### D. Migrating a Ganeti VM to Proxmox VE
-
-```bash
-# Preview cluster-wide placement & projected post-migration balance
-./pve-place.py --pve-host r1u36 --plan-all remote/migration-inventory/ganeti-lib30/instances-table.txt
-
-# Non-destructive dry-run for a target instance
-./migrate-ganeti-to-pve.sh <instance-fqdn> --dry-run --debug
-
-# Zero-downtime Pass 1 (4x-SSH sequential ZVOL push + @pass1 + Path-A GRUB if needed)
-./migrate-ganeti-to-pve.sh <instance-fqdn> --phase pass1 --debug
-
-# Zero-downtime isolated boot test (all NICs link_down=1)
-./migrate-ganeti-to-pve.sh <instance-fqdn> --phase testboot --skip-inspect
-./migrate-ganeti-to-pve.sh <instance-fqdn> --phase testboot-clean --skip-inspect
-
-# Minimized-downtime cutover (shutdown -> 4 MiB SHA-256 delta -> start PVE + pvesr)
-./migrate-ganeti-to-pve.sh <instance-fqdn> --phase cutover --skip-inspect --debug
-
-# Local automated regression suite
-./test-migration-tools.sh
-```
-
-For full architecture, VLAN rules (`br0002 -> tag=1`), Path-A GRUB handling, rollback, and `zamd` rsync-to-ZFS backup integration, see [`GANETI-TO-PROXMOX-GUIDE.md`](GANETI-TO-PROXMOX-GUIDE.md).
+   # 5. Strict 6-gate post-cutover verification (FAIL=0)
+   sleep 18
+   ./verify-migrated-vm.sh "$VM" --ganeti "$GANETI_MASTER" --run-pvesr
+   ```
 
 ---
 
-## Documentation Index
+## Tool Index
 
-- [`AGENTS.md`](AGENTS.md): Mandatory operator & agent steering rules (1-VM fail-fast workflow, isolated `testboot`, strict verification gates, auto-handled platform traps).
-- [`OSCAR-TO-PROXMOX-PLAN.md`](OSCAR-TO-PROXMOX-PLAN.md): Active `oscar.gnt.ffzg.hr` &rarr; `proxmox-cluster` migration plan, live execution tracker (Waves 0–4), and `mudrac2` ZFS shrink runbook.
-- [`GANETI-TO-PROXMOX-GUIDE.md`](GANETI-TO-PROXMOX-GUIDE.md): Operational runbook and architecture reference for Ganeti &rarr; Proxmox VE evacuation and `zamd` rsync-to-ZFS backups.
-- [`GANETI-TO-PROXMOX-PLAN.md`](GANETI-TO-PROXMOX-PLAN.md): Completed `libng` migration plan, cluster inventory analysis, VMID/pool/tag conventions, placement model, and 5-wave roadmap.
-- [`GANETI-KERNEL-MIGRATION.md`](GANETI-KERNEL-MIGRATION.md): Deep-dive technical guide for partition insertion, DRBD unbinding/rebinding, and GRUB setup.
-- [`OVPN-UPGRADE-GUIDE.md`](OVPN-UPGRADE-GUIDE.md): Staged distribution upgrade procedures, repository configurations, Perl/LDAP authentication changes, and disk space management.
-- [`DOT1X-UPGRADE-PLAN.md`](DOT1X-UPGRADE-PLAN.md): Edge 802.1X RADIUS operational guide, maintenance constraints, and staged upgrade roadmap.
-- [`remote/`](remote/): Archived infrastructure state, configuration backups, and post-migration/post-upgrade verification captures.
+| File | Purpose |
+| :--- | :--- |
+| [`blocksync-zvol.py`](blocksync-zvol.py) | Zero-dependency Python sparse + 4-stripe sequential + 4 MiB SHA-256 delta ZVOL sync with Merkle verification |
+| [`migrate-ganeti-to-pve.sh`](migrate-ganeti-to-pve.sh) | End-to-end 2-pass orchestrator (`--dry-run`, `pass1`, `testboot`, `testboot-clean`, `cutover`, `rollback`) + Path-A GRUB/MBR conversion |
+| [`pve-place.py`](pve-place.py) | Usage-aware Proxmox node/replica placement & VMID allocator with JSON anti-affinity config |
+| [`verify-migrated-vm.sh`](verify-migrated-vm.sh) | Per-VM `--mode before|testboot|after` verifier (console, ICMP `0%`, ARP MAC, `tap*i0` RX, `pvesr`, `ADMIN_down`) |
+| [`verify-cluster-migration.sh`](verify-cluster-migration.sh) | Fleet-wide split-brain, `pvesr`, host clone hygiene, and ZFS backup verifier |
+| [`inventory-migration.sh`](inventory-migration.sh) | Read-only Ganeti + Proxmox pre-flight inventory collector |
+| [`pve-zvol-snap-shell.sh`](pve-zvol-snap-shell.sh) | Zero-copy ZFS clone mount helper for rsync-to-ZFS backups (MBR/GPT/raw, compatible with `ffzg/zfs-tools`) |
+| [`pve-zvol-zfs-backup.sh`](pve-zvol-zfs-backup.sh) | Pure ZFS `zfs send -c [-i]` backup for Windows/raw ZVOLs with dynamic `pvesh` node discovery |
+| [`lv-insert-part.sh`](lv-insert-part.sh) | Insert 1 MiB MBR partition table onto unpartitioned raw ext4 LVs/ZVOLs + read-only inspect |
+| [`migrate-to-kernel.sh`](migrate-to-kernel.sh) | Standalone Ganeti host-kernel -> internal-kernel/GRUB helper (SSH or offline `--chroot`) |
+| [`test-migration-tools.sh`](test-migration-tools.sh) | Automated syntax, `blocksync-zvol.py` integrity/tamper, `pve-place.py` invariant, and skill tests |
+
+---
+
+## Documentation
+
+- [**FFZG 72-VM Case Study (`CASE-STUDY.md`)**](CASE-STUDY.md) — Real-world numbers, benchmarks, flagship migrations (`koha.ffzg.hr`, `mudrac`, `pauk`/`ws1–ws3`, `zamd`), and lessons learned.
+- [**Technical & Edge-Case Guide (`GANETI-TO-PROXMOX-GUIDE.md`)**](GANETI-TO-PROXMOX-GUIDE.md) — Deep dive into Path-A GRUB conversion, NIC PCI pinning, Windows VirtIO bindings, nested ZFS-on-ZVOL, and ZFS backups.
+- [**Host-Kernel Migration Reference (`GANETI-KERNEL-MIGRATION.md`)**](GANETI-KERNEL-MIGRATION.md) & [**Raw-to-Partitioned Conversion (`INSERT-PARTITION.md`)**](INSERT-PARTITION.md).
+- [**AI-Agent Steering Rules (`AGENTS.md`)**](AGENTS.md) & [**Proxmox Admin Skill (`.agents/skills/proxmox-admin/`)**](.agents/skills/proxmox-admin/SKILL.md).
+
+---
+
+## License
+
+Licensed under the **GNU General Public License v3.0** — see [`LICENSE`](LICENSE).
