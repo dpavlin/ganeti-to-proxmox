@@ -23,8 +23,9 @@ set -euo pipefail
 
 INSTANCE="${1:-}"
 DISK="${2:-0}"
-PVE_API_HOST="${PVE_API_HOST:-r1u38}"
+PVE_API_HOST="${PVE_API_HOST:-pve1}"
 STORAGE="${STORAGE:-zfs}"
+BACKUP_PARENTS="${BACKUP_PARENTS:-/zamd/cluster /zamd/oscar}"
 CACHE_JSON="${PVE_RESOURCES_CACHE:-/dev/shm/pve-resources.json}"
 CACHE_MAX_AGE=300
 DEBUG="${DEBUG:-0}"
@@ -101,7 +102,7 @@ MNT_DIR="/dev/shm/zamd-pve-${VMID}-${DISK}"
 UMOUNT_SH="/dev/shm/zamd-pve-${VMID}-${DISK}-umount.sh"
 
 # Archive current PVE VM config alongside the ZFS backup dataset if parent dir exists
-for parent in /zamd/cluster /zamd/oscar; do
+for parent in $BACKUP_PARENTS; do
     if [[ -d "${parent}/${INSTANCE}" ]]; then
         ssh -n "${SSH_OPTS[@]}" "root@${PVE_NODE}" "qm config '${VMID}'" > "${parent}/${INSTANCE}/pve-${VMID}.conf" || true
     fi

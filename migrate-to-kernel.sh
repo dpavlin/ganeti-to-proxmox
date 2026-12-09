@@ -4,7 +4,7 @@
 # Migrate Ganeti instance from host-provided kernel to internal VM kernel & GRUB
 #
 # Supports two execution modes:
-#   - Standard (SSH):   Uses kssh root@<instance> to install grub-pc/kernel.
+#   - Standard (SSH):   Uses ssh root@<instance> to install grub-pc/kernel.
 #   - Chroot (--chroot): Works WITHOUT an account/SSH on the target VM by
 #                        inspecting via LVM snapshot and installing GRUB to MBR
 #                        inside an offline chroot on the primary Ganeti node.
@@ -20,7 +20,8 @@ set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REMOTE_BACKUP_DIR="${SCRIPT_DIR}/remote"
-KSSH="${KSSH:-$(command -v kssh 2>/dev/null || echo /home/dpavlin/bin/kssh)}"
+KSSH="${SSH_CMD:-${KSSH:-$(command -v ssh)}}"
+GANETI_MASTERS="${GANETI_MASTERS:-gnt-master}"
 
 # Default configuration
 MASTER_NODE=""
@@ -113,7 +114,7 @@ set -- "${POSITIONAL[@]}"
 INSTANCE_INPUT="${1:-}"
 [[ -z "$INSTANCE_INPUT" ]] && usage
 
-[[ -x "$KSSH" ]] || die "kssh binary not found or not executable: $KSSH"
+[[ -x "$KSSH" ]] || die "SSH binary not found or not executable: $KSSH"
 
 # Auto-detect Ganeti master hosting INSTANCE_INPUT if not specified
 detect_master() {
@@ -123,7 +124,7 @@ detect_master() {
         return 0
     fi
     local first_reachable=""
-    for candidate in "r1u32" "lib30"; do
+    for candidate in $GANETI_MASTERS; do
         debug "Probing Ganeti master candidate: $candidate"
         if "$KSSH" -o ConnectTimeout=3 -o BatchMode=yes "root@$candidate" "gnt-cluster getmaster" >/dev/null 2>&1; then
             local master_fqdn master_short

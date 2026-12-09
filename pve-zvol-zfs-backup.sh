@@ -1,28 +1,30 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # pve-zvol-zfs-backup.sh
-# Pure ZFS-native incremental ZVOL backup from Proxmox VE -> zamd.
+# Pure ZFS-native incremental ZVOL backup from Proxmox VE -> OpenZFS backup host.
 #
 # - Dynamically resolves a VM's current Proxmox node and VMID across the cluster
-#   so live VM migrations between r1u34/r1u36/r1u38 never break backups.
-# - Takes a daily @zamd-YYYY-MM-DD snapshot on the VM's primary Proxmox node
-#   (automatically replicated to the peer node by pvesr */15).
+#   so live VM migrations between nodes never break backups.
+# - Takes a daily @<SNAP_PREFIX>YYYY-MM-DD snapshot on the VM's primary Proxmox
+#   node (automatically replicated to the peer node by pvesr */15).
 # - Pulls a compressed raw ZFS stream (zfs send -c [-i @common]) into
-#   zamd/pve-zvol/<instance>/<disk>, transferring only changed blocks daily.
-# - Retains only the newest PVE_KEEP_SNAPS (default 2) @zamd-* snapshots on
-#   Proxmox while keeping full snapshot history on zamd.
+#   <ZAMD_BASE>/<instance>/<disk>, transferring only changed blocks daily.
+# - Retains only the newest PVE_KEEP_SNAPS (default 2) snapshots on Proxmox
+#   while keeping full snapshot history on the ZFS backup server.
 #
 # Usage:
-#   ./pve-zvol-zfs-backup.sh                    # default Windows ZVOL list
-#   ./pve-zvol-zfs-backup.sh <instance> [disk]  # single VM disk (default: 0)
-#   ./pve-zvol-zfs-backup.sh --tag 2026-12-08-test theta.ffzg.hr 0
+#   PVE_NODES="pve1 pve2 pve3" ZAMD_BASE="backup/pve-zvol" \
+#     ./pve-zvol-zfs-backup.sh <instance> [disk]
+#   BACKUP_VMS="win-app:0 win-db:0" ./pve-zvol-zfs-backup.sh
+#   ./pve-zvol-zfs-backup.sh --tag 2026-12-09-test win-app 0
 # ==============================================================================
 set -euo pipefail
 
-PVE_NODES="${PVE_NODES:-r1u36 r1u34 r1u38}"
-ZAMD_BASE="${ZAMD_BASE:-zamd/pve-zvol}"
+PVE_NODES="${PVE_NODES:-pve1 pve2 pve3}"
+ZAMD_BASE="${ZAMD_BASE:-${BACKUP_BASE:-zamd/pve-zvol}}"
 SNAP_PREFIX="${SNAP_PREFIX:-zamd-}"
 PVE_KEEP_SNAPS="${PVE_KEEP_SNAPS:-2}"
+BACKUP_VMS="${BACKUP_VMS:-}"
 SSH_CIPHER="${SSH_CIPHER:-aes128-gcm@openssh.com}"
 SSH_OPTS=(-n -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null)
 
@@ -135,10 +137,16 @@ backup_vm() {
 
 if [[ $# -ge 1 ]]; then
     backup_vm "$1" "${2:-0}"
+elif [[ -n "$BACKUP_VMS" ]]; then
+    for entry in $BACKUP_VMS; do
+        vm_name="${entry%%:*}"
+        vm_disk="0"
+        [[ "$entry" == *:* ]] && vm_disk="${entry#*:}"
+        backup_vm "$vm_name" "$vm_disk"
+    done
 else
-    backup_vm kappa.ffzg.hr 0
-    backup_vm theta.ffzg.hr 0
-    backup_vm safeq 0
+    sed -n '2,20p' "$0" >&2
+    exit 1
 fi
 
 zfs list -t snapshot -o name,used,refer,written -r "${ZAMD_BASE}" | tail -n 15

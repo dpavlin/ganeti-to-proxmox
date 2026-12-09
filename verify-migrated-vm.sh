@@ -18,13 +18,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KSSH="${KSSH:-/home/dpavlin/bin/kssh}"
+KSSH="${SSH_CMD:-${KSSH:-$(command -v ssh)}}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
-GANETI_MASTER="${GANETI_MASTER:-lib30}"
-PVE_API_NODE="${PVE_API_NODE:-r1u36}"
-VLAN1_PROBE="${VLAN1_PROBE:-r1u34}"
-VLAN21_PROBE="${VLAN21_PROBE:-pluton.ffzg.hr}"
-VLAN60_PROBE="${VLAN60_PROBE:-prod.vbz.ffzg.hr}"
+GANETI_MASTER="${GANETI_MASTER:-gnt-master}"
+PVE_API_NODE="${PVE_API_NODE:-pve1}"
+VLAN1_PROBE="${VLAN1_PROBE:-$PVE_API_NODE}"
+VLAN21_PROBE="${VLAN21_PROBE:-}"
+VLAN60_PROBE="${VLAN60_PROBE:-}"
+DHCP_HOST="${DHCP_HOST:-}"
+DNS_SUFFIXES="${DNS_SUFFIXES:-}"
 
 INSTANCE=""
 MODE="after"
@@ -74,7 +76,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$INSTANCE" ]] || { usage; exit 1; }
-[[ -x "$KSSH" ]] || die "kssh not executable at: $KSSH"
+[[ -x "$KSSH" ]] || die "SSH binary not executable at: $KSSH"
 
 SHORT="${INSTANCE%%.*}"
 WORK_DIR="${SCRIPT_DIR}/remote/migrations/${SHORT}"
@@ -113,8 +115,8 @@ if [[ -n "${GNT_NIC_SPECS_CSV:-}" ]]; then
 fi
 
 # Resolve guest IP: prefer explicit --ip, then static INSPECT_NET_IP, then MAC-matched ARP
-# (avoids hitting a proxy/CNAME when <short>.ffzg.hr differs from the VM's DHCP IP),
-# then DNS (<instance>, <instance>.dhcp.ffzg.hr, <instance>.ffzg.hr).
+# (avoids hitting a proxy/CNAME when DNS differs from the VM's DHCP IP),
+# then optional DHCP_HOST leases, then DNS lookup.
 GUEST_IP="${OVERRIDE_IP:-}"
 if [[ -z "$GUEST_IP" && -n "$INSPECT_NET_IP" && "$INSPECT_NET_IP" != "unknown" ]]; then
     GUEST_IP="$INSPECT_NET_IP"
@@ -122,25 +124,29 @@ fi
 if [[ -z "$GUEST_IP" && -n "$PRIMARY_MAC" ]]; then
     GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@${VLAN1_PROBE}" "ip -4 neigh show | awk 'tolower(\$5)==\"${PRIMARY_MAC}\" {print \$1; exit}'" 2>/dev/null || true)"
 fi
-if [[ -z "$GUEST_IP" && -n "$PRIMARY_MAC" ]]; then
-    GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@deenes.ffzg.hr" "ip -4 neigh show | awk 'tolower(\$5)==\"${PRIMARY_MAC}\" {print \$1; exit}'" 2>/dev/null || true)"
+if [[ -z "$GUEST_IP" && -n "$PRIMARY_MAC" && -n "$DHCP_HOST" ]]; then
+    GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@${DHCP_HOST}" "ip -4 neigh show | awk 'tolower(\$5)==\"${PRIMARY_MAC}\" {print \$1; exit}'" 2>/dev/null || true)"
 fi
-if [[ -z "$GUEST_IP" && -n "$PRIMARY_MAC" ]]; then
-    GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@deenes.ffzg.hr" "awk -v mac='${PRIMARY_MAC}' '/^lease /{ip=\$2} /hardware ethernet/{m=tolower(\$3); sub(/;/,\"\",m); if(m==mac) last=ip} END{if(last) print last}' /var/lib/dhcp/dhcpd.leases 2>/dev/null" 2>/dev/null || true)"
+if [[ -z "$GUEST_IP" && -n "$PRIMARY_MAC" && -n "$DHCP_HOST" ]]; then
+    GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@${DHCP_HOST}" "awk -v mac='${PRIMARY_MAC}' '/^lease /{ip=\$2} /hardware ethernet/{m=tolower(\$3); sub(/;/,\"\",m); if(m==mac) last=ip} END{if(last) print last}' /var/lib/dhcp/dhcpd.leases 2>/dev/null" 2>/dev/null || true)"
 fi
 if [[ -z "$GUEST_IP" ]]; then
-    for cand in "${INSTANCE}.dhcp.ffzg.hr" "${INSTANCE}" "${INSTANCE}.ffzg.hr"; do
+    dns_cands=("${INSTANCE}")
+    for sfx in $DNS_SUFFIXES; do
+        dns_cands+=("${INSTANCE}.${sfx}")
+    done
+    for cand in "${dns_cands[@]}"; do
         GUEST_IP="$("$KSSH" "${SSH_OPTS[@]}" "root@${VLAN1_PROBE}" "getent ahostsv4 '${cand}' 2>/dev/null | awk '{print \$1; exit}'" 2>/dev/null || true)"
         [[ -n "$GUEST_IP" ]] && break
     done
 fi
 
-# Select probe host by VLAN / subnet
+# Select probe host by VLAN (falls back to VLAN1_PROBE if VLAN-specific probe unset)
 PROBE_HOST="${OVERRIDE_VIA:-}"
 if [[ -z "$PROBE_HOST" ]]; then
-    if [[ "$PRIMARY_VLAN" == "21" || "$GUEST_IP" == 10.21.* ]]; then
+    if [[ "$PRIMARY_VLAN" == "21" && -n "$VLAN21_PROBE" ]]; then
         PROBE_HOST="$VLAN21_PROBE"
-    elif [[ "$PRIMARY_VLAN" == "60" || "$GUEST_IP" == 10.60.* ]]; then
+    elif [[ "$PRIMARY_VLAN" == "60" && -n "$VLAN60_PROBE" ]]; then
         PROBE_HOST="$VLAN60_PROBE"
     else
         PROBE_HOST="$VLAN1_PROBE"

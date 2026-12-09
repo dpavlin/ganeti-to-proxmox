@@ -12,12 +12,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KSSH="${KSSH:-/home/dpavlin/bin/kssh}"
+KSSH="${SSH_CMD:-${KSSH:-$(command -v ssh)}}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
-GANETI_MASTER="${GANETI_MASTER:-lib30}"
-PVE_API_NODE="${PVE_API_NODE:-r1u36}"
-PVE_NODES=(r1u34 r1u36 r1u38)
-ZAMD_HOST="${ZAMD_HOST:-zamd}"
+GANETI_MASTER="${GANETI_MASTER:-gnt-master}"
+PVE_API_NODE="${PVE_API_NODE:-pve1}"
+read -r -a PVE_NODES <<< "${PVE_NODES_LIST:-pve1 pve2 pve3}"
+ZAMD_HOST="${ZAMD_HOST:-${BACKUP_HOST:-backup-zfs}}"
 
 CHECK_DATE="$(date '+%Y-%m-%d')"
 SAVE=false
@@ -56,7 +56,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-[[ -x "$KSSH" ]] || die "kssh not executable at: $KSSH"
+[[ -x "$KSSH" ]] || die "SSH binary not executable at: $KSSH"
 
 run_audit() {
     local PASS=0 FAIL=0 WARN=0

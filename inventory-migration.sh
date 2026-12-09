@@ -16,11 +16,11 @@
 set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KSSH="${KSSH:-$(command -v kssh 2>/dev/null || echo /home/dpavlin/bin/kssh)}"
+KSSH="${SSH_CMD:-${KSSH:-$(command -v ssh)}}"
 
-GANETI_MASTER="lib30"
-PVE_HOST="r1u36"
-PILOT_INSTANCE="zemlja.ffzg.hr"
+GANETI_MASTER="${GANETI_MASTER:-gnt-master}"
+PVE_HOST="${PVE_HOST:-pve1}"
+PILOT_INSTANCE="${PILOT_INSTANCE:-}"
 OUT_DIR="${SCRIPT_DIR}/remote/migration-inventory"
 SKIP_SNAPSHOT=false
 DEBUG=false

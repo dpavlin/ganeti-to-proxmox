@@ -16,18 +16,22 @@
 set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KSSH="${KSSH:-$(command -v kssh 2>/dev/null || echo /home/dpavlin/bin/kssh)}"
+KSSH="${SSH_CMD:-${KSSH:-$(command -v ssh)}}"
 PLACE_PY="${SCRIPT_DIR}/pve-place.py"
 BLOCKSYNC_PY="${SCRIPT_DIR}/blocksync-zvol.py"
 LV_INSPECT_SH="${SCRIPT_DIR}/lv-insert-part.sh"
 
-GANETI_MASTER="lib30"
-PVE_API_HOST="r1u36"
-STORAGE="zfs"
-SNAP_SIZE="2G"
-REPLICATION_SCHEDULE="*/15"
-STREAMS=""
-STREAMS_DEFAULT=4
+GANETI_MASTER="${GANETI_MASTER:-gnt-master}"
+PVE_API_HOST="${PVE_API_HOST:-pve1}"
+STORAGE="${STORAGE:-zfs}"
+SNAP_SIZE="${SNAP_SIZE:-2G}"
+REPLICATION_SCHEDULE="${REPLICATION_SCHEDULE:-*/15}"
+STREAMS="${STREAMS:-}"
+STREAMS_DEFAULT="${STREAMS_DEFAULT:-4}"
+PUBLIC_BRIDGE="${PUBLIC_BRIDGE:-br0002}"
+PUBLIC_BRIDGE_VLAN="${PUBLIC_BRIDGE_VLAN:-1}"
+GANETI_CLUSTER_NAME="${GANETI_CLUSTER_NAME:-}"
+PVE_HA_CRITICAL="${PVE_HA_CRITICAL:-}"
 
 INSTANCE_INPUT=""
 PHASE=""
@@ -125,7 +129,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-[[ -x "$KSSH" ]] || die "kssh not executable at: $KSSH"
+[[ -x "$KSSH" ]] || die "SSH binary not executable at: $KSSH"
 [[ -x "$PLACE_PY" ]] || die "pve-place.py missing or not executable: $PLACE_PY"
 [[ -x "$BLOCKSYNC_PY" ]] || die "blocksync-zvol.py missing or not executable: $BLOCKSYNC_PY"
 
@@ -135,12 +139,9 @@ ssh_run() {
     "$KSSH" "${SSH_OPTS[@]}" "root@${host}" "$@"
 }
 
-# Default to 1 stream on oscar (1GbE LACP layer3+4 avoids 4-stream microburst retransmits)
+# Default transfer stream count (override with --streams 1 on 1GbE LACP links)
 if [[ -z "$STREAMS" ]]; then
-    case "$GANETI_MASTER" in
-        r1u28*|r1u30*|r1u32*|oscar*) STREAMS=1 ;;
-        *) STREAMS="$STREAMS_DEFAULT" ;;
-    esac
+    STREAMS="$STREAMS_DEFAULT"
 fi
 
 # ==============================================================================
@@ -272,30 +273,15 @@ if os_family == "windows":
     else:
         ostype = "win10"
 
-# Pool classification
-OSCAR_INFOSL = {
-    "syslog", "ovpn.ffzg.hr", "influx", "smokeping.dhcp.ffzg.hr",
-    "webmail2", "mudrac2", "ws2", "ws3", "mu", "static", "inf",
-    "k-kopirke", "bbbstat",
-}
-OSCAR_LIBRARY = {"koha.ffzg.hr"}
-OSCAR_DEPT = {
-    "a1.ffzg.unizg.hr", "a2-on-ssd", "caponeu", "erjecnik",
-    "exppsi.dhcp.ffzg.hr", "faust", "hra1-backup", "isvu-potvrde",
-    "kappa.ffzg.hr", "kineziologija", "limesurvey", "odin.ffzg.hr",
-    "omp.dhcp.ffzg.hr", "praksa", "psi", "scalestat", "seedsproject",
-    "vsefer.dhcp.ffzg.hr", "zzl", "zzltest",
-}
+# Pool classification (override explicitly with --pool or ganetimgr:* tags)
 if status != "running":
     pool = "archive"
-elif row[0] in OSCAR_INFOSL or "ganetimgr:group:infosl" in tags:
+elif "ganetimgr:group:infosl" in tags:
     pool = "infosl"
-elif row[0] in OSCAR_LIBRARY:
+elif any(t.startswith("ganetimgr:group:library") for t in tags):
     pool = "library"
-elif row[0] in OSCAR_DEPT:
+elif any(t.startswith("ganetimgr:group:dept") for t in tags):
     pool = "dept"
-elif "ganetimgr:user:dpavlin" in tags:
-    pool = "library"
 else:
     pool = "research"
 
@@ -309,14 +295,17 @@ for t in tags:
 pve_tags.append("os-" + os_family)
 if status != "running":
     pve_tags.append("admin-down")
-if row[0] in ("dns01.net.ffzg.hr", "deenes.ffzg.hr", "aai.net.ffzg.hr", "dot1x.net.ffzg.hr", "black.ffzg.hr", "xle.ffzg.hr", "mx01.ffzg.hr"):
+ha_set = {x.strip() for x in os.environ.get("PVE_HA_CRITICAL", "").replace(",", " ").split() if x.strip()}
+if row[0] in ha_set:
     pve_tags.append("ha-critical")
 
-# Map bridges -> VLAN tags (br0002 -> tag=1, brNNNN -> tag=int(NNNN))
+# Map bridges -> VLAN tags (PUBLIC_BRIDGE -> PUBLIC_BRIDGE_VLAN, brNNNN -> int(NNNN))
+pub_br = os.environ.get("PUBLIC_BRIDGE", "br0002")
+pub_vlan = int(os.environ.get("PUBLIC_BRIDGE_VLAN", "1"))
 nic_specs = []
 for idx, (mac, br) in enumerate(zip(nic_macs, nic_links)):
-    if br == "br0002":
-        vlan = 1
+    if br == pub_br:
+        vlan = pub_vlan
     else:
         m = re.match(r"^br0*(\d+)$", br)
         if not m:
@@ -543,10 +532,7 @@ EOF
 }
 
 build_description() {
-    local cluster_fqdn="cluster.gnt.ffzg.hr"
-    case "$GANETI_MASTER" in
-        r1u28*|r1u30*|r1u32*|oscar*) cluster_fqdn="oscar.gnt.ffzg.hr" ;;
-    esac
+    local cluster_fqdn="${GANETI_CLUSTER_NAME:-$GANETI_MASTER}"
     cat <<EOF
 Migrated from Ganeti cluster \`${cluster_fqdn}\`
 - **Original FQDN:** \`${INSTANCE_FQDN}\`
@@ -1206,7 +1192,7 @@ phase_testboot() {
 
     ssh_run "$TARGET_NODE" "qm start '${TARGET_VMID}' --timeout 120"
     log "INFO" "VMID ${TARGET_VMID} started in isolated mode (all NICs link_down=1)."
-    log "INFO" "Inspect boot console: kssh root@${TARGET_NODE} -t 'qm terminal ${TARGET_VMID}'"
+    log "INFO" "Inspect boot console: ${KSSH} root@${TARGET_NODE} -t 'qm terminal ${TARGET_VMID}'"
     log "INFO" "When verified, run:   $0 ${INSTANCE_FQDN} --phase testboot-clean"
 }
 

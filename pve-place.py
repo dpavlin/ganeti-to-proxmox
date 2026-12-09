@@ -24,31 +24,9 @@ import shutil
 import subprocess
 import sys
 
-TRANSIENT_VMIDS = {122, 123}  # glib28 (r1u34), glib30 (r1u36)
-
-ANTI_AFFINITY = {
-    "dns01.net.ffzg.hr": "dns",
-    "deenes.ffzg.hr": "dns",
-    "aai.net.ffzg.hr": "auth",
-    "dot1x.net.ffzg.hr": "auth",
-    "black.ffzg.hr": "core-ops",
-    "xle.ffzg.hr": "core-ops",
-    "mx01.ffzg.hr": "core-ops",
-    "ws1.net.ffzg.hr": "web-ws",
-    "ws2": "web-ws",
-    "ws3": "web-ws",
-    "koha.ffzg.hr": "koha",
-    "koha-dev.rot13.org": "koha",
-    "koha-test": "koha",
-    "mudrac2": "mail",
-    "webmail2": "mail",
-    "zzl": "zzl",
-    "zzltest": "zzl",
-}
-
-PINNED_VMIDS = {
-    "zemlja.ffzg.hr": 301,
-}
+TRANSIENT_VMIDS = set()
+ANTI_AFFINITY = {}
+PINNED_VMIDS = {}
 
 VMID_RANGES = {
     "infosl": (200, 299),
@@ -56,7 +34,25 @@ VMID_RANGES = {
     "research": (300, 399),
     "archive": (400, 499),
     "dept": (500, 599),
+    "default": (200, 299),
 }
+
+
+def load_placement_config(config_path):
+    """Load optional JSON overrides for transient_vmids, anti_affinity, pinned_vmids, vmid_ranges."""
+    global TRANSIENT_VMIDS, ANTI_AFFINITY, PINNED_VMIDS, VMID_RANGES
+    if not config_path:
+        return
+    with open(config_path) as f:
+        cfg = json.load(f)
+    if "transient_vmids" in cfg:
+        TRANSIENT_VMIDS = {int(v) for v in cfg["transient_vmids"]}
+    if "anti_affinity" in cfg:
+        ANTI_AFFINITY = dict(cfg["anti_affinity"])
+    if "pinned_vmids" in cfg:
+        PINNED_VMIDS = {k: int(v) for k, v in cfg["pinned_vmids"].items()}
+    if "vmid_ranges" in cfg:
+        VMID_RANGES = {k: (int(v[0]), int(v[1])) for k, v in cfg["vmid_ranges"].items()}
 
 
 def log(level, msg, debug_enabled=False):
@@ -275,8 +271,12 @@ def apply_virtual_placement(nodes, inst_name, primary, replica, vcpus, ram_mb,
 
 def main():
     ap = argparse.ArgumentParser(description="Usage-aware Proxmox VE placement & VMID allocator")
-    ap.add_argument("--pve-host", help="Query live Proxmox cluster via kssh root@<host>")
-    ap.add_argument("--kssh", default=os.environ.get("KSSH", shutil.which("kssh") or "/home/dpavlin/bin/kssh"))
+    ap.add_argument("--pve-host", help="Query live Proxmox cluster via ssh root@<host>")
+    ap.add_argument("--kssh", "--ssh", dest="kssh",
+                    default=os.environ.get("SSH_CMD") or os.environ.get("KSSH") or shutil.which("ssh") or "ssh",
+                    help="SSH binary (default: $SSH_CMD, $KSSH, or ssh)")
+    ap.add_argument("--config", default=os.environ.get("PVE_PLACE_CONFIG", ""),
+                    help="Optional JSON placement config (anti_affinity, transient_vmids, pinned_vmids, vmid_ranges)")
     ap.add_argument("--resources", help="Cached cluster-resources.json path")
     ap.add_argument("--replication", help="Optional cached replication.json path")
     ap.add_argument("--storage", default="zfs", help="Target PVE ZFS storage name (default: zfs)")
@@ -287,7 +287,7 @@ def main():
     ap.add_argument("--vcpus", type=int, default=1)
     ap.add_argument("--ram-mb", type=int, default=1024)
     ap.add_argument("--disk-mb", type=int, default=10240)
-    ap.add_argument("--pool", default="research", choices=sorted(VMID_RANGES.keys()))
+    ap.add_argument("--pool", default="research", help="Target Proxmox resource pool (default: research)")
     ap.add_argument("--stopped", action="store_true", help="Instance is ADMIN_down")
     ap.add_argument("--pin-primary", help="Pin primary node (e.g. existing VM node) when selecting replica")
 
@@ -295,6 +295,10 @@ def main():
     ap.add_argument("--plan-all", help="Simulate placement for all instances in ganeti instances-table.txt")
 
     args = ap.parse_args()
+    if args.config:
+        load_placement_config(args.config)
+    if args.pool not in VMID_RANGES:
+        ap.error("Unknown --pool '{}' (configured ranges: {})".format(args.pool, ", ".join(sorted(VMID_RANGES))))
 
     if args.resources:
         with open(args.resources) as f:
@@ -321,8 +325,8 @@ def main():
             lines = [l.rstrip("\n") for l in f if l.strip()]
         hdr = lines[0].split("|")
         rows = [dict(zip(hdr, l.split("|"))) for l in lines[1:]]
-        # Pilot first, then alphabetical
-        rows.sort(key=lambda r: (0 if r["Instance"] == "zemlja.ffzg.hr" else 1, r["Instance"]))
+        # Pinned pilot VMs first, then alphabetical
+        rows.sort(key=lambda r: (0 if r["Instance"] in PINNED_VMIDS else 1, r["Instance"]))
 
         print("{:<24} {:>4} {:<8} {:<6} {:<6} {:>4} {:>7} {:>8}  {}".format(
             "INSTANCE", "VMID", "POOL", "NODE", "REP", "vCPU", "RAM_MiB", "DISK_GiB", "STATUS"))
@@ -349,7 +353,8 @@ def main():
             print("{:<24} {:>4} {:<8} {:<6} {:<6} {:>4} {:>7} {:>8.1f}  {}".format(
                 name, vmid, pool, primary, replica, vcpus, ram_mb, disk_mb / 1024.0, r["Status"]))
 
-        print("\n=== PROJECTED POST-MIGRATION BALANCE (EXCLUDING TRANSIENT glib28/122 & glib30/123) ===")
+        print("\n=== PROJECTED POST-MIGRATION BALANCE (EXCLUDING TRANSIENT VMIDS {}) ===".format(
+            sorted(TRANSIENT_VMIDS) if TRANSIENT_VMIDS else "none"))
         for nname, n in sorted(nodes.items()):
             print("  {}: running={:2d}  eff_vcpu={:5.1f}/{:<2d}  eff_ram={:5.1f}/{:.0f}GiB  "
                   "pri_disk={:6.1f}GiB  rep_disk={:6.1f}GiB  total_zfs={:6.1f}GiB".format(

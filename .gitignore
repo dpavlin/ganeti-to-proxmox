@@ -8,4 +8,6 @@ passwd-*
 *.tgz
 *.bak
 *.hashes
-remote/migrations/*/host-boot/
+cluster.env
+remote/
+__pycache__/
