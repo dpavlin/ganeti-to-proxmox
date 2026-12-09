@@ -1,0 +1,13 @@
+Instance|Status|VCPUs|Memory|Disk_sizes|Tags
+pilot.example.org|running|2|1024|30720|ganetimgr:group:library
+dns1.example.org|running|2|2048|16384|ganetimgr:group:infosl
+dns2.example.org|running|4|4096|32768|ganetimgr:group:infosl
+auth1.example.org|running|4|2048|16384|ganetimgr:group:infosl
+auth2.example.org|running|2|1024|16384|ganetimgr:group:infosl
+core1.example.org|running|8|16384|20480|ganetimgr:group:infosl
+core2.example.org|running|4|4096|20480|ganetimgr:group:infosl
+core3.example.org|running|4|4096|20480|ganetimgr:group:infosl
+web1.example.org|running|6|4096|102400|ganetimgr:group:infosl
+web2.example.org|running|4|4096|112640|ganetimgr:group:infosl
+web3.example.org|running|4|4096|81920|ganetimgr:group:infosl
+archive1.example.org|ADMIN_down|2|2048|20480|

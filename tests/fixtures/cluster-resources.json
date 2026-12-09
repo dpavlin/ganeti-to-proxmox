@@ -1,0 +1,12 @@
+[
+  {"type": "node", "node": "pve1", "status": "online", "maxcpu": 64, "maxmem": 540000000000, "cpu": 0.08, "mem": 140000000000},
+  {"type": "node", "node": "pve2", "status": "online", "maxcpu": 64, "maxmem": 540000000000, "cpu": 0.07, "mem": 135000000000},
+  {"type": "node", "node": "pve3", "status": "online", "maxcpu": 64, "maxmem": 540000000000, "cpu": 0.05, "mem": 110000000000},
+  {"type": "storage", "node": "pve1", "storage": "zfs", "maxdisk": 18000000000000, "disk": 2000000000000},
+  {"type": "storage", "node": "pve2", "storage": "zfs", "maxdisk": 18000000000000, "disk": 1900000000000},
+  {"type": "storage", "node": "pve3", "storage": "zfs", "maxdisk": 18000000000000, "disk": 1500000000000},
+  {"type": "qemu", "vmid": 122, "name": "gnt-host1", "node": "pve1", "status": "running", "maxcpu": 32, "maxmem": 137438953472, "mem": 118000000000, "maxdisk": 1600000000000},
+  {"type": "qemu", "vmid": 123, "name": "gnt-host2", "node": "pve2", "status": "running", "maxcpu": 32, "maxmem": 137438953472, "mem": 115000000000, "maxdisk": 1600000000000},
+  {"type": "qemu", "vmid": 101, "name": "app-existing", "node": "pve3", "status": "running", "maxcpu": 4, "maxmem": 8589934592, "mem": 4294967296, "maxdisk": 107374182400},
+  {"type": "lxc",  "vmid": 102, "name": "ct-unconstrained", "node": "pve3", "status": "running", "maxcpu": 64, "cpu": 0.02, "maxmem": 17179869184, "mem": 2147483648, "maxdisk": 53687091200}
+]

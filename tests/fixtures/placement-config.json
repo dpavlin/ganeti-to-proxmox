@@ -1,0 +1,25 @@
+{
+  "transient_vmids": [122, 123],
+  "pinned_vmids": {
+    "pilot.example.org": 301
+  },
+  "anti_affinity": {
+    "dns1.example.org": "dns",
+    "dns2.example.org": "dns",
+    "auth1.example.org": "auth",
+    "auth2.example.org": "auth",
+    "core1.example.org": "core-ops",
+    "core2.example.org": "core-ops",
+    "core3.example.org": "core-ops",
+    "web1.example.org": "web",
+    "web2.example.org": "web",
+    "web3.example.org": "web"
+  },
+  "vmid_ranges": {
+    "infosl": [200, 299],
+    "library": [300, 399],
+    "research": [300, 399],
+    "archive": [400, 499],
+    "dept": [500, 599]
+  }
+}
