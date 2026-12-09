@@ -24,11 +24,13 @@ Built and battle-tested migrating **72 production VMs** across two Ganeti cluste
 ## Migration Pipeline
 
 ```mermaid
-flowchart LR
-    A["1. Inspect (--dry-run)<br/>Ganeti metadata + RO LVM snap"] --> B["2. Pass 1 (Zero Downtime)<br/>blocksync-zvol.py -> sparse ZVOL + @pass1"]
-    B --> C["3. Isolated Testboot<br/>All NICs link_down=1 + ttyS0/VGA check"]
-    C --> D["4. Cutover<br/>Ganeti shutdown -> 4 MiB SHA-256 delta -> PVE start"]
-    D --> E["5. Strict Verify (FAIL=0)<br/>ICMP 0% + ARP MAC + tap RX + pvesr OK + ADMIN_down"]
+flowchart TD
+    A["Step 1: Inspect - Ganeti metadata and read-only LVM snapshot"]
+    B["Step 2: Pass 1 - Live sparse ZVOL copy via blocksync-zvol"]
+    C["Step 3: Isolated testboot - All NICs disconnected + console check"]
+    D["Step 4: Cutover - Ganeti shutdown, 4 MiB SHA-256 delta, PVE start"]
+    E["Step 5: Strict verify - ICMP, ARP MAC, tap RX, pvesr OK, Ganeti down"]
+    A --> B --> C --> D --> E
 ```
 
 ---
