@@ -14,7 +14,8 @@ In December 2026, all **72 production VMs** across both remaining Ganeti cluster
 | **Path-A Host-Kernel Conversions** | `9` (incl. unpartitioned raw ext4) | `10` (incl. `e2fsck` repair & `+3G` expand) | **`19`** |
 | **Windows Guests** | `2` (Win2003 R2, Win2012 R2) | `1` (Windows 7) | **`3`** |
 | **Post-Migration `pvesr` Health** | `37 / 37` `OK` (`FailCount=0`) | `35 / 35` `OK` (`FailCount=0`) | **`72 / 72` `OK`** |
-| **Ganeti Running After Cutover** | `0` (retiring hosts purged: `+3.46 TiB` ZFS) | `0` (`35` `ADMIN_down` rollback holds) | **`0`** |
+| **Ganeti Running After Cutover** | `0` (retiring hosts purged: `+3.46 TiB` ZFS) | `0` (physical `r1u28`/`r1u30`/`r1u32` powered off) | **`0`** |
+| **Post-Soak Snapshot Prune** | Migration snaps pruned (`~540+ GiB` cluster-wide) | All temporary `@pass1`/`@cutover`/`@pre-grub` cleared | **`0` left** |
 
 ---
 
@@ -50,7 +51,7 @@ In December 2026, all **72 production VMs** across both remaining Ganeti cluster
 
 ### `zamd.ffzg.hr` (Backup Continuity Without PBS or `syncoid`)
 - **Linux VMs:** [`pve-zvol-snap-shell.sh`](pve-zvol-snap-shell.sh) plugs straight into `ffzg/zfs-tools`'s existing `rsync-ganeti.sh` (auto-detecting migrated VMs via `pvesh`, mounting a disposable ZFS clone, selecting the largest Linux partition to handle GPT BIOS-boot/EFI VMs, and cleaning up cleanly).
-- **Windows ZVOLs:** Replaced `diskrsync` with pure-ZFS [`pve-zvol-zfs-backup.sh`](pve-zvol-zfs-backup.sh) (`pvesh` node lookup -> `@zamd-YYYY-MM-DD` -> `zfs send -c [-i @common]`), reclaiming **`+518 GiB`** on `zamd`. Because `pvesr` replicates custom `@zamd-*` snapshots automatically to the peer Proxmox node, live VM migrations keep daily ZFS incrementals unbroken.
+- **Windows ZVOLs:** Replaced `diskrsync` with pure-ZFS [`pve-zvol-zfs-backup.sh`](pve-zvol-zfs-backup.sh) (`pvesh` node lookup -> `@zamd-YYYY-MM-DD` -> `zfs send -c [-i @common]`), reclaiming **`+518 GiB`** on `zamd`. Because `pvesr` replicates custom `@zamd-*` snapshots automatically to the peer Proxmox node, live VM migrations keep daily ZFS incrementals unbroken (verified Day-2 nightly incrementals: `376–609 MiB` in `<2 min`).
 
 ---
 
